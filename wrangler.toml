@@ -6,19 +6,20 @@ compatibility_date = "2026-11-01"
 command = "cargo install -q worker-build@~0.8 && worker-build --release"
 watch_dir = ["src", "public"]   # pages are compiled into the Worker
 
-# Cleanup job: expires unpaid donations and deletes old voice clips.
+# Cleanup job: expires unpaid donations and clears old voice flags.
 [triggers]
 crons = ["*/30 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "stream-donate"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "c0fe621e-69bd-4e31-9661-03c393c11c0e"   # not a secret: only usable with account credentials
 migrations_dir = "migrations"
 
-[[r2_buckets]]
+# Voice clips + generated TTS audio. Entries expire on their own (expiration_ttl).
+[[kv_namespaces]]
 binding = "VOICE"
-bucket_name = "stream-donate-voice"
+id = "4034665092a3486ebc82105367e471e7"   # not a secret: only usable with account credentials
 
 [[durable_objects.bindings]]
 name = "OVERLAY"
@@ -31,16 +32,15 @@ new_sqlite_classes = ["OverlayHub"]
 [observability]
 enabled = true
 
-# Public, non-secret settings. Secrets go in `wrangler secret put` (see README).
+# Generic settings. Site-specific values (PUBLIC_URL, STREAMER_NAME, STREAMER_TAGLINE,
+# TURNSTILE_SITE_KEY) and all secrets are set with `wrangler secret put` so this public
+# file stays the same for everyone (see README). Locally they come from .dev.vars.
 [vars]
-PUBLIC_URL = "https://donate.example.com"   # your real domain, no trailing slash
-STREAMER_NAME = "ชื่อสตรีมเมอร์"
-STREAMER_TAGLINE = "ขอบคุณทุกการสนับสนุน"
 MIN_AMOUNT = "20"            # baht
 MAX_AMOUNT = "20000"         # baht
 PRESETS = "20,50,100,300,500"
-MAX_VOICE_SECONDS = "15"
-MAX_VOICE_BYTES = "600000"   # ~600 KB
-VOICE_RETENTION_DAYS = "7"
+MAX_VOICE_SECONDS = "5"
+MAX_VOICE_BYTES = "150000"   # 5 s at 48 kbps is ~30 KB; headroom for Safari's default bitrate
+VOICE_KEEP_MINUTES = "10"    # voice clip is deleted this long after payment (it has played by then)
+TTS_RETENTION_DAYS = "7"     # cached spoken-alert MP3s (for /admin replay)
 TTS_VOICE = "Aoede"          # Google Chirp3-HD Thai voice for OBS read-out (overlay &voice= overrides)
-TURNSTILE_SITE_KEY = "REPLACE_WITH_TURNSTILE_SITE_KEY"

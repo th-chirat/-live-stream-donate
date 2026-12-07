@@ -1,7 +1,7 @@
 //! Server-side text-to-speech (Google Cloud TTS, Chirp3-HD Thai voices).
 //!
 //! OBS's browser source can't use the computer's speech voices, so the alert
-//! text is turned into an MP3 here, cached in R2, and played by the overlay
+//! text is turned into an MP3 here, cached in KV, and played by the overlay
 //! through a plain <audio> element that OBS captures like any other sound.
 //! Each donation is synthesized at most once per voice (cost + abuse control).
 

@@ -9,3 +9,6 @@ OMISE_SECRET_KEY=skey_test_xxx
 GOOGLE_TTS_KEY=
 OVERLAY_KEY=dev-overlay-key-change-me
 ADMIN_KEY=dev-admin-key-change-me
+# Site-specific (set with wrangler secret put in production):
+STREAMER_NAME=Streamer
+STREAMER_TAGLINE=

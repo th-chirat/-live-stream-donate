@@ -14,29 +14,29 @@ payment is verified.
 - **Payments via Omise (Opn Payments)**: PromptPay QR, TrueMoney QR (desktop) and TrueMoney app hand-off (mobile). The QR is rendered on our own page, which polls for the result and flips to "thank you" by itself.
 - **Payment verification never trusts the client or the webhook** — the Worker re-reads every charge from the payment API with its secret key before an alert can fire (details below).
 - **Real-time OBS overlay** over WebSocket through a Durable Object (hibernation API): dark "liquid glass" card, animated rainbow rim, canvas confetti that scales with the amount, adjustable size/position.
-- **Thai text-to-speech that OBS can actually capture**: alerts are synthesized server-side with Google Cloud TTS (Chirp3-HD voices), cached in R2, and played through a normal `<audio>` element. Falls back to the browser's voice if not configured.
-- **Voice messages** recorded in the browser (MediaRecorder), validated by magic bytes, stored privately in R2 and auto-deleted after N days.
+- **Thai text-to-speech that OBS can actually capture**: alerts are synthesized server-side with Google Cloud TTS (Chirp3-HD voices), cached in Workers KV, and played through a normal `<audio>` element. Falls back to the browser's voice if not configured.
+- **Voice messages** recorded in the browser (MediaRecorder), validated by magic bytes, limited to 5 seconds, stored privately in Workers KV and deleted 10 minutes after payment (`expiration_ttl`), once it has played on stream.
 - Text *or* voice (not both), dark mode, mobile-friendly layout, admin page (replay / skip an alert / test the overlay).
 
 ## How it works
 
 ```
 Viewer ─ /  (form + recorder + Turnstile)
-   │  POST /api/donate ─► validate, store voice in R2, insert "pending" row in D1
+   │  POST /api/donate ─► validate, store voice in KV, insert "pending" row in D1
    ▼
 Omise creates a PromptPay / TrueMoney charge ─► QR shown on our page (mobile: TrueMoney app opens)
    │  POST /webhook/omise  (just a hint)   +   page polls /api/donation/<id>/status
    ▼
 Worker GETs the charge from api.omise.co with the secret key ─► all checks pass?
    ─► atomic UPDATE … SET status='paid' … RETURNING ─► Durable Object ─► WebSocket ─► OBS /overlay
-                                                                     └► /api/tts/<id> (MP3, cached in R2)
+                                                                     └► /api/tts/<id> (MP3, cached in KV)
 ```
 
 | Piece | Cloudflare product | Purpose |
 |---|---|---|
 | Worker (Rust → WASM) | Workers | API, pages, payment verification |
 | `DB` | D1 (SQLite) | donations |
-| `VOICE` | R2 | voice clips + generated TTS audio (auto-expiring) |
+| `VOICE` | Workers KV | voice clips + generated TTS audio (auto-expiring via `expiration_ttl`) |
 | `OVERLAY` | Durable Objects | fan-out of alerts to OBS over WebSocket |
 | Turnstile | Turnstile | bot protection on the donate form |
 | Cron (`*/30`) | Cron Triggers | re-check stale payments, retention cleanup |
@@ -50,7 +50,7 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 - **Private media.** Voice clips and TTS audio require the overlay or admin key and exist only for paid donations; uploads are checked by magic bytes, not `Content-Type`.
 - **Secrets** live only in Cloudflare secrets / a git-ignored `.dev.vars`; comparisons are constant-time; a missing secret fails closed. IDs are 128-bit CSPRNG values.
 - **Hardening headers**: HSTS, `Referrer-Policy: no-referrer` (keeps the overlay key out of referrers), `frame-ancestors 'none'`, `nosniff`, Permissions-Policy (microphone only on the donate page).
-- **Privacy & cost control**: voice clips and generated speech are deleted after `VOICE_RETENTION_DAYS`; unpaid rows are cleaned up; each donation is synthesized at most once per voice.
+- **Privacy & cost control**: voice clips are deleted `VOICE_KEEP_MINUTES` after payment and generated speech after `TTS_RETENTION_DAYS`; unpaid rows are cleaned up; each donation is synthesized at most once per voice.
 
 ## Testing
 
@@ -59,7 +59,7 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 
 ## Tech stack
 
-Rust · WebAssembly · Cloudflare Workers / D1 / R2 / Durable Objects / Turnstile · Omise (Opn Payments) · Google Cloud Text-to-Speech · vanilla JS/CSS (no framework, no build step) · Canvas API · MediaRecorder · WebSocket
+Rust · WebAssembly · Cloudflare Workers / D1 / KV / Durable Objects / Turnstile · Omise (Opn Payments) · Google Cloud Text-to-Speech · vanilla JS/CSS (no framework, no build step) · Canvas API · MediaRecorder · WebSocket
 
 ---
 
@@ -103,14 +103,17 @@ npx wrangler d1 create stream-donate
 ```
 นำ `database_id` ที่ได้ไปใส่ใน `wrangler.toml`
 ```powershell
-npx wrangler r2 bucket create stream-donate-voice
+npx wrangler kv namespace create stream-donate-voice
 ```
+นำ `id` ที่ได้ไปใส่ใน `[[kv_namespaces]]` ของ `wrangler.toml`
 ```powershell
 npx wrangler d1 migrations apply stream-donate --remote
 ```
 
 ### 3. ตั้งค่าใน `wrangler.toml` → `[vars]`
-`PUBLIC_URL` (โดเมนจริง ไม่มี `/` ท้าย), `STREAMER_NAME`, `TURNSTILE_SITE_KEY`, จำนวนเงินขั้นต่ำ/สูงสุด, `TTS_VOICE` ฯลฯ
+จำนวนเงินขั้นต่ำ/สูงสุด, ปุ่มจำนวนเงิน, ความยาวเสียง, `TTS_VOICE` ฯลฯ
+
+ค่าเฉพาะของแต่ละเว็บ `PUBLIC_URL` (โดเมนจริง ไม่มี `/` ท้าย), `STREAMER_NAME`, `STREAMER_TAGLINE`, `TURNSTILE_SITE_KEY` ใส่ด้วย `npx wrangler secret put <ชื่อ>` แบบเดียวกับข้อ 4
 
 ### 4. ใส่ secrets (ไม่อยู่ในโค้ด ไม่อยู่ใน git)
 สร้าง key สุ่มที่ปลอดภัย (รัน 2 ครั้ง ได้ OVERLAY_KEY และ ADMIN_KEY):

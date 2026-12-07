@@ -12,3 +12,6 @@
 
 # personal handoff notes (local only)
 CONTEXT.md
+
+# production keys handed to the streamer (local only)
+.prod-keys.txt

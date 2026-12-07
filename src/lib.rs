@@ -1,7 +1,7 @@
 //! Stream donation Worker (Rust / workers-rs).
 //!
 //! Flow: donor fills the form -> POST /api/donate (Turnstile + validation,
-//! voice clip to R2, pending row in D1, Omise charge created) -> donor scans
+//! voice clip to KV, pending row in D1, Omise charge created) -> donor scans
 //! the PromptPay / TrueMoney QR (or is sent to the TrueMoney app) -> Omise
 //! calls POST /webhook/omise, and the donor's page polls /status -> either way
 //! the Worker re-reads the charge from Omise's API with the secret key, and
@@ -104,8 +104,8 @@ fn config(env: &Env) -> Result<Response> {
         "min_amount": min_amount(env),
         "max_amount": var_num(env, "MAX_AMOUNT", 20000),
         "presets": presets,
-        "max_voice_seconds": var_num(env, "MAX_VOICE_SECONDS", 15),
-        "max_voice_bytes": var_num(env, "MAX_VOICE_BYTES", 600_000),
+        "max_voice_seconds": var_num(env, "MAX_VOICE_SECONDS", 5),
+        "max_voice_bytes": var_num(env, "MAX_VOICE_BYTES", 150_000),
         "turnstile_site_key": var_str(env, "TURNSTILE_SITE_KEY", ""),
     }))?;
     resp.headers_mut().set("Cache-Control", "public, max-age=60")?;
@@ -159,7 +159,7 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
     }
 
     // Optional voice clip: bounded size, verified by magic bytes.
-    let max_voice = var_num(env, "MAX_VOICE_BYTES", 600_000) as usize;
+    let max_voice = var_num(env, "MAX_VOICE_BYTES", 150_000) as usize;
     let mut voice: Option<(Vec<u8>, &'static str)> = None;
     if let Some(FormEntry::File(file)) = form.get("voice") {
         if file.size() > 0 {
@@ -178,10 +178,11 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
     let now = now_ms();
     let db = env.d1("DB")?;
 
-    if let Some((bytes, ct)) = voice.as_ref() {
-        env.bucket("VOICE")?
-            .put(voice_key(&id), bytes.clone())
-            .http_metadata(HttpMetadata { content_type: Some(ct.to_string()), ..Default::default() })
+    // The content type is re-sniffed from the bytes when the clip is served.
+    if let Some((bytes, _)) = voice.as_ref() {
+        env.kv("VOICE")?
+            .put_bytes(&voice_key(&id), bytes)?
+            .expiration_ttl(voice_ttl_secs(env))
             .execute()
             .await?;
     }
@@ -305,6 +306,11 @@ async fn settle(env: &Env, row: &PendingRow) -> Result<&'static str> {
                 if let Err(e) = broadcast(env, &alert_json(paid)).await {
                     // Payment is recorded; the streamer can replay from /admin.
                     console_error!("broadcast failed: {e}");
+                }
+                if paid.has_voice == 1 {
+                    if let Err(e) = expire_voice_soon(env, &paid.id).await {
+                        console_error!("voice ttl {}: {e}", paid.id);
+                    }
                 }
             }
             Ok("paid")
@@ -462,14 +468,10 @@ async fn voice(req: Request, env: &Env) -> Result<Response> {
     if paid.is_none() {
         return json_error(404, "not found");
     }
-    let Some(obj) = env.bucket("VOICE")?.get(voice_key(&id)).execute().await? else {
+    let Some(bytes) = env.kv("VOICE")?.get(&voice_key(&id)).bytes().await? else {
         return json_error(404, "not found");
     };
-    let ct = obj.http_metadata().content_type.unwrap_or_else(|| "application/octet-stream".into());
-    let bytes = match obj.body() {
-        Some(b) => b.bytes().await?,
-        None => return json_error(404, "not found"),
-    };
+    let ct = sniff_audio(&bytes).unwrap_or("application/octet-stream");
     let mut resp = Response::from_bytes(bytes)?;
     resp.headers_mut().set("Content-Type", &ct)?;
     resp.headers_mut().set("Cache-Control", "private, no-store")?;
@@ -485,7 +487,7 @@ struct TtsRow {
 }
 
 /// Spoken alert as MP3 (Google TTS), for OBS. Overlay key required; only paid
-/// donations (or the admin test alert); generated once per voice, then served from R2.
+/// donations (or the admin test alert); generated once per voice, then served from KV.
 async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
     let id = req.path().trim_start_matches("/api/tts/").to_string();
     if id != "test" && !is_valid_id(&id) {
@@ -507,15 +509,9 @@ async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
         return json_error(503, "tts not configured");
     }
 
-    let bucket = env.bucket("VOICE")?;
+    let kv = env.kv("VOICE")?;
     let ck = tts::cache_key(&id, &voice);
-    let cached = match bucket.get(&ck).execute().await? {
-        Some(obj) => match obj.body() {
-            Some(b) => Some(b.bytes().await?),
-            None => None,
-        },
-        None => None,
-    };
+    let cached = kv.get(&ck).bytes().await?;
     let bytes = match cached {
         Some(b) => b,
         None => {
@@ -535,8 +531,8 @@ async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
             };
             match tts::synthesize(&api_key, &voice, &text).await {
                 Ok(b) => {
-                    let meta = HttpMetadata { content_type: Some("audio/mpeg".into()), ..Default::default() };
-                    bucket.put(&ck, b.clone()).http_metadata(meta).execute().await?;
+                    // Contains the donor's name/message: expires like voice clips.
+                    kv.put_bytes(&ck, &b)?.expiration_ttl(retention_secs(env)).execute().await?;
                     b
                 }
                 Err(e) => {
@@ -620,6 +616,35 @@ fn min_amount(env: &Env) -> i64 {
     var_num(env, "MIN_AMOUNT", 20).max(omise::MIN_BAHT)
 }
 
+/// How long cached spoken-alert MP3s are kept, in seconds (KV expiration_ttl).
+fn retention_secs(env: &Env) -> u64 {
+    (var_num(env, "TTS_RETENTION_DAYS", 7).max(1) * 24 * 60 * 60) as u64
+}
+
+/// How long a voice clip is kept after payment, in seconds. One alert with a
+/// 5 s clip takes ~10-15 s on screen, so even a queue of ~20 alerts after a
+/// burst of donations has finished within 10 minutes. KV's minimum TTL is 60 s.
+fn voice_keep_secs(env: &Env) -> u64 {
+    (var_num(env, "VOICE_KEEP_MINUTES", 10).max(1) * 60) as u64
+}
+
+/// Initial TTL when the clip is uploaded (before payment): the payment window
+/// plus the pending grace period, then the post-payment keep time.
+fn voice_ttl_secs(env: &Env) -> u64 {
+    (omise::PAY_WINDOW_S + PENDING_GRACE_MS / 1000) as u64 + voice_keep_secs(env)
+}
+
+/// Once paid, rewrite the clip with a short TTL so it disappears a few minutes
+/// after it has played on stream (privacy: no voice archive).
+async fn expire_voice_soon(env: &Env, id: &str) -> Result<()> {
+    let kv = env.kv("VOICE")?;
+    let key = voice_key(id);
+    if let Some(bytes) = kv.get(&key).bytes().await? {
+        kv.put_bytes(&key, &bytes)?.expiration_ttl(voice_keep_secs(env)).execute().await?;
+    }
+    Ok(())
+}
+
 fn voice_key(id: &str) -> String {
     format!("voice/{id}")
 }
@@ -643,8 +668,8 @@ async fn broadcast(env: &Env, msg: &serde_json::Value) -> Result<u64> {
 
 /// Remove an unpaid donation and its voice clip (best effort).
 async fn discard_pending(env: &Env, id: &str) {
-    if let Ok(bucket) = env.bucket("VOICE") {
-        let _ = bucket.delete(voice_key(id)).await;
+    if let Ok(kv) = env.kv("VOICE") {
+        let _ = kv.delete(&voice_key(id)).await;
     }
     if let Ok(db) = env.d1("DB") {
         if let Ok(stmt) = db
@@ -672,7 +697,6 @@ async fn scheduled(_ev: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 
 async fn cleanup(env: &Env) -> Result<()> {
     let db = env.d1("DB")?;
-    let bucket = env.bucket("VOICE")?;
     let now = now_ms();
 
     // 1. Payments past their QR expiry: ask Omise one last time (catches a
@@ -700,9 +724,9 @@ async fn cleanup(env: &Env) -> Result<()> {
         }
     }
 
-    // 2. Voice retention for paid donations (privacy: don't keep voices forever).
-    let days = var_num(env, "VOICE_RETENTION_DAYS", 7).max(1);
-    let cutoff = now - days * 24 * 60 * 60 * 1000;
+    // 2. Voice clips expire in KV a few minutes after payment (expire_voice_soon);
+    //    here we just clear the flag so /admin shows the clip is gone.
+    let cutoff = now - voice_keep_secs(env) as i64 * 1000;
     let old = db
         .prepare("SELECT id FROM donations WHERE status = 'paid' AND has_voice = 1 AND paid_at < ?1 LIMIT 500")
         .bind(&[(cutoff as f64).into()])?
@@ -710,19 +734,10 @@ async fn cleanup(env: &Env) -> Result<()> {
         .await?
         .results::<IdRow>()?;
     for r in &old {
-        bucket.delete(voice_key(&r.id)).await?;
         db.prepare("UPDATE donations SET has_voice = 0 WHERE id = ?1")
             .bind(&[r.id.clone().into()])?
             .run()
             .await?;
-    }
-
-    // 2b. Spoken-alert MP3s (they contain the donor's name/message) follow the same retention.
-    let listed = bucket.list().prefix("tts/").limit(500).execute().await?;
-    for o in listed.objects() {
-        if (o.uploaded().as_millis() as i64) < cutoff {
-            bucket.delete(o.key()).await?;
-        }
     }
 
     // 3. Forget expired rows after 30 days.
