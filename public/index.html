@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>สนับสนุนสตรีมเมอร์</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/donate.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="summary">
+      <header class="brand">
+        <div class="avatar" id="avatar" aria-hidden="true">S</div>
+        <span class="brand-name" id="streamer-name">Streamer</span>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="สลับโหมดมืด/สว่าง" title="สลับโหมดมืด/สว่าง">
+          <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+          <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10Zm-1-16h2v3h-2V1Zm0 19h2v3h-2v-3ZM1 11h3v2H1v-2Zm19 0h3v2h-3v-2ZM4.2 2.8l2.1 2.1-1.4 1.4-2.1-2.1 1.4-1.4Zm13.5 13.5 2.1 2.1-1.4 1.4-2.1-2.1 1.4-1.4ZM2.8 19.8l2.1-2.1 1.4 1.4-2.1 2.1-1.4-1.4ZM16.3 6.3l2.1-2.1 1.4 1.4-2.1 2.1-1.4-1.4Z"/></svg>
+        </button>
+      </header>
+
+      <div class="summary-body">
+        <p class="eyebrow" id="tagline">สนับสนุนสตรีมเมอร์</p>
+        <p class="total" id="total">฿0</p>
+
+        <div class="preview">
+          <p class="preview-label">ตัวอย่างที่จะขึ้นบนจอสตรีม</p>
+          <div class="alert-card">
+            <div class="alert-top">
+              <span class="alert-name" id="pv-name">ผู้ไม่ประสงค์ออกนาม</span>
+              <span class="alert-amount" id="pv-amount">฿0</span>
+            </div>
+            <p class="alert-msg" id="pv-msg">ข้อความของคุณจะแสดงตรงนี้</p>
+            <p class="alert-voice" id="pv-voice" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+              <span>มีข้อความเสียง</span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <footer class="legal">
+        <span>ชำระเงินผ่าน <strong class="brand-word">Omise</strong></span>
+        <span class="sep" aria-hidden="true"></span>
+        <span>เข้ารหัสปลอดภัย</span>
+      </footer>
+    </aside>
+
+    <main class="pane">
+      <form id="donate-form" novalidate>
+        <section class="block">
+          <h2>จำนวนเงิน</h2>
+          <div class="chips" id="chips" role="radiogroup" aria-label="จำนวนเงิน"></div>
+          <label class="input-amount">
+            <span class="prefix">฿</span>
+            <input id="amount" name="amount" type="text" inputmode="numeric" autocomplete="off" placeholder="ระบุจำนวนเอง" aria-label="จำนวนเงิน (บาท)">
+          </label>
+          <p class="hint" id="amount-hint"></p>
+        </section>
+
+        <section class="block">
+          <h2>ข้อความ</h2>
+          <div class="group">
+            <input id="name" name="name" type="text" maxlength="32" autocomplete="nickname" placeholder="ชื่อที่จะแสดง (ไม่บังคับ)" aria-label="ชื่อที่จะแสดง">
+          </div>
+          <div class="seg" role="radiogroup" aria-label="รูปแบบข้อความ">
+            <button type="button" class="seg-btn" role="radio" aria-checked="true" data-mode="text">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v2H4V5Zm0 6h16v2H4v-2Zm0 6h10v2H4v-2Z"/></svg>พิมพ์ข้อความ
+            </button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="voice">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>ข้อความเสียง
+            </button>
+          </div>
+
+          <div id="text-panel">
+            <div class="group">
+              <textarea id="message" name="message" maxlength="200" rows="3" placeholder="พิมพ์ข้อความถึงสตรีมเมอร์ (ไม่บังคับ)" aria-label="ข้อความ"></textarea>
+            </div>
+            <p class="hint right"><span id="count">0</span>/200</p>
+          </div>
+
+          <div id="voice-panel" hidden>
+          <div class="recorder" id="recorder" data-state="idle">
+            <button type="button" class="rec-btn" id="rec-start">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></svg>
+              <span>กดเพื่ออัดเสียง</span>
+              <span class="rec-limit" id="rec-limit"></span>
+            </button>
+
+            <div class="rec-live">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="rec-time" id="rec-time">0:00</span>
+              <div class="meter" aria-hidden="true"><span id="rec-meter"></span></div>
+              <button type="button" class="icon-btn" id="rec-stop" aria-label="หยุดอัด">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              </button>
+            </div>
+
+            <div class="rec-done">
+              <button type="button" class="icon-btn" id="rec-play" aria-label="ฟังเสียง">
+                <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg>
+                <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+              </button>
+              <span class="rec-label">ข้อความเสียง <span id="rec-len">0:00</span></span>
+              <button type="button" class="icon-btn ghost" id="rec-delete" aria-label="ลบเสียง">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2Zm-3 6h12l-1 12H7L6 9Z"/></svg>
+              </button>
+            </div>
+          </div>
+          <p class="hint" id="rec-hint"></p>
+          </div>
+        </section>
+
+        <section class="block">
+          <h2>ชำระด้วย</h2>
+          <div class="methods" role="radiogroup" aria-label="ช่องทางชำระเงิน">
+            <label class="method">
+              <input type="radio" name="method" value="promptpay" checked>
+              <span class="method-icon qr" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3Zm2 2v4h4V5H5Zm8-2h8v8h-8V3Zm2 2v4h4V5h-4ZM3 13h8v8H3v-8Zm2 2v4h4v-4H5Zm8-2h2v2h-2v-2Zm2 2h2v2h-2v-2Zm2-2h4v2h-4v-2Zm-4 4h2v4h-2v-4Zm4 0h4v4h-2v-2h-2v-2Z"/></svg>
+              </span>
+              <span class="method-name">PromptPay</span>
+            </label>
+            <label class="method">
+              <input type="radio" name="method" value="truemoney">
+              <span class="method-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H18v3h1.5A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-13A2.5 2.5 0 0 1 4 17.5v-11ZM6.5 6a.5.5 0 0 0 0 1H16V6H6.5ZM6 9v8.5a.5.5 0 0 0 .5.5H19v-3h-3.5a2.5 2.5 0 0 1 0-5H19V9H6Zm9.5 3a.5.5 0 0 0 0 1H19v-1h-3.5Z"/></svg>
+              </span>
+              <span class="method-name">TrueMoney Wallet</span>
+            </label>
+          </div>
+        </section>
+
+        <div class="turnstile" id="turnstile"></div>
+
+        <button type="submit" class="pay" id="pay" disabled>สนับสนุน</button>
+        <p class="error" id="error" role="alert" hidden></p>
+        <p class="fine">ข้อความจะขึ้นบนจอหลังชำระเงินสำเร็จ · ห้ามใช้ถ้อยคำหยาบคาย สตรีมเมอร์สามารถข้ามข้อความได้</p>
+      </form>
+
+      <!-- Step 2: scan to pay (shown after the form is submitted) -->
+      <section class="payview" id="payview" hidden>
+        <div class="pay-head">
+          <h2 id="pay-title">สแกนเพื่อชำระเงิน</h2>
+          <span class="pay-amount" id="pay-amount">฿0</span>
+        </div>
+        <div class="qr-box">
+          <img id="qr" alt="QR สำหรับชำระเงิน" width="260" height="260">
+          <p class="qr-loading" id="qr-loading">กำลังโหลด QR…</p>
+        </div>
+        <p class="pay-steps" id="pay-steps"></p>
+        <p class="countdown">QR หมดอายุใน <strong id="countdown">15:00</strong></p>
+        <button type="button" class="btn-outline" id="qr-save">บันทึกรูป QR</button>
+        <p class="pay-status"><span class="spinner" aria-hidden="true"></span><span id="pay-status">รอการชำระเงิน…</span></p>
+        <button type="button" class="btn-text" id="pay-cancel">ยกเลิก / เปลี่ยนช่องทางชำระเงิน</button>
+      </section>
+
+      <section class="result" id="done-view" hidden>
+        <div class="check" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M9.5 16.2 5.3 12l-1.4 1.4 5.6 5.6L20.1 8.4 18.7 7z"/></svg>
+        </div>
+        <h2>ได้รับการสนับสนุนแล้ว ขอบคุณมาก!</h2>
+        <p>ข้อความของคุณกำลังขึ้นบนจอสตรีม</p>
+        <button type="button" class="btn-outline" id="again">สนับสนุนอีกครั้ง</button>
+      </section>
+
+      <section class="result" id="expired-view" hidden>
+        <h2>QR หมดอายุแล้ว</h2>
+        <p>ยังไม่มีการตัดเงิน กรุณาสร้างรายการใหม่</p>
+        <button type="button" class="btn-outline" id="retry">ลองใหม่</button>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

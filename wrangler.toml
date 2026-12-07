@@ -1,0 +1,46 @@
+name = "stream-donate"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "cargo install -q worker-build@~0.8 && worker-build --release"
+watch_dir = ["src", "public"]   # pages are compiled into the Worker
+
+# Cleanup job: expires unpaid donations and deletes old voice clips.
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "stream-donate"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "VOICE"
+bucket_name = "stream-donate-voice"
+
+[[durable_objects.bindings]]
+name = "OVERLAY"
+class_name = "OverlayHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OverlayHub"]
+
+[observability]
+enabled = true
+
+# Public, non-secret settings. Secrets go in `wrangler secret put` (see README).
+[vars]
+PUBLIC_URL = "https://donate.example.com"   # your real domain, no trailing slash
+STREAMER_NAME = "ชื่อสตรีมเมอร์"
+STREAMER_TAGLINE = "ขอบคุณทุกการสนับสนุน"
+MIN_AMOUNT = "20"            # baht
+MAX_AMOUNT = "20000"         # baht
+PRESETS = "20,50,100,300,500"
+MAX_VOICE_SECONDS = "15"
+MAX_VOICE_BYTES = "600000"   # ~600 KB
+VOICE_RETENTION_DAYS = "7"
+TTS_VOICE = "Aoede"          # Google Chirp3-HD Thai voice for OBS read-out (overlay &voice= overrides)
+TURNSTILE_SITE_KEY = "REPLACE_WITH_TURNSTILE_SITE_KEY"

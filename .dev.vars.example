@@ -1,0 +1,11 @@
+# Copy to .dev.vars for `npx wrangler dev`. Never commit .dev.vars.
+PUBLIC_URL=http://localhost:8787
+# Cloudflare's official Turnstile test keys (always pass):
+TURNSTILE_SITE_KEY=1x00000000000000000000AA
+TURNSTILE_SECRET=1x0000000000000000000000000000000AA
+# Omise TEST keys only (Dashboard -> switch to Test -> Keys):
+OMISE_SECRET_KEY=skey_test_xxx
+# Google Cloud API key restricted to Cloud Text-to-Speech (optional; OBS read-out):
+GOOGLE_TTS_KEY=
+OVERLAY_KEY=dev-overlay-key-change-me
+ADMIN_KEY=dev-admin-key-change-me

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>จัดการโดเนท</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <form class="login" id="login">
+    <h2>เข้าสู่หน้าจัดการ</h2>
+    <div class="group">
+      <input id="key" type="password" autocomplete="current-password" placeholder="Admin key" aria-label="Admin key">
+    </div>
+    <button class="btn primary" type="submit">เข้าสู่ระบบ</button>
+    <p class="status" id="login-status"></p>
+  </form>
+
+  <main class="admin" id="panel" hidden>
+    <div class="admin-head">
+      <h1>รายการโดเนท</h1>
+      <div class="toolbar">
+        <button class="btn" id="btn-test" type="button">ส่งแจ้งเตือนทดสอบ</button>
+        <button class="btn danger" id="btn-skip" type="button">ข้ามข้อความที่กำลังแสดง</button>
+        <button class="btn" id="btn-logout" type="button">ออกจากระบบ</button>
+      </div>
+    </div>
+    <div class="list" id="list"></div>
+    <p class="status" id="status"></p>
+  </main>
+</body>
+</html>
