@@ -131,6 +131,20 @@
               </span>
               <span class="method-name">TrueMoney Wallet</span>
             </label>
+            <label class="method" id="method-mb">
+              <input type="radio" name="method" value="mobile_banking">
+              <span class="method-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm0 2v16h8V4H8Zm3 13h2v2h-2v-2Zm-1.5-9.5L12 6l2.5 1.5V8h-5v-.5ZM10 9h1v3h-1V9Zm3 0h1v3h-1V9Zm-3.5 4h5v1h-5v-1Z"/></svg>
+              </span>
+              <span class="method-name">Mobile Banking</span>
+              <span class="method-note" id="mb-note" hidden>เฉพาะมือถือ</span>
+            </label>
+          </div>
+          <div class="banks" id="banks" role="radiogroup" aria-label="เลือกธนาคาร" hidden>
+            <label class="bank"><input type="radio" name="bank" value="ktb"><img class="bank-logo" src="/static/banks/ktb.png" alt="" width="28" height="28">กรุงไทย</label>
+            <label class="bank"><input type="radio" name="bank" value="kbank"><img class="bank-logo" src="/static/banks/kbank.png" alt="" width="28" height="28">กสิกรไทย</label>
+            <label class="bank"><input type="radio" name="bank" value="scb"><img class="bank-logo" src="/static/banks/scb.png" alt="" width="28" height="28">ไทยพาณิชย์</label>
+            <p class="hint">ระบบจะเปิดแอปธนาคารให้กดยืนยันการโอน แล้วกลับมาหน้านี้อัตโนมัติ</p>
           </div>
         </section>
 

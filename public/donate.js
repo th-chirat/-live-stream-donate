@@ -23,9 +23,21 @@
       document.title = "สนับสนุน " + c.streamer_name;
       $("streamer-name").textContent = c.streamer_name;
       $("avatar").textContent = (c.streamer_name.trim()[0] || "S").toUpperCase();
+      if (c.avatar_url && c.avatar_url.startsWith("/api/avatar?")) {
+        const img = new Image();
+        img.alt = "";
+        img.onload = () => $("avatar").replaceChildren(img);
+        img.src = c.avatar_url;
+      }
       $("tagline").textContent = c.tagline || "สนับสนุน " + c.streamer_name;
       $("amount-hint").textContent = `ขั้นต่ำ ${baht(c.min_amount)} · สูงสุด ${baht(c.max_amount)}`;
       $("rec-limit").textContent = `สูงสุด ${c.max_voice_seconds} วินาที`;
+      // The streamer can switch voice messages off from /admin.
+      if (c.voice_enabled === false) {
+        document.querySelector(".seg").hidden = true;
+        voiceBlob = null;
+        setMode("text");
+      }
       buildChips(c.presets);
       setAmount(c.presets[Math.min(2, c.presets.length - 1)] || c.min_amount);
       loadTurnstile(c.turnstile_site_key);
@@ -76,6 +88,20 @@
     }
     payBtn.disabled = !(amountOk() && turnstileToken);
   }
+
+  // ---------------------------------------------------------------- payment method
+  // Mobile Banking opens the bank's app, so it only works on the phone itself.
+  // On a computer it is shown disabled; PromptPay's QR works with any bank app.
+  const mbInput = form.querySelector("input[value=mobile_banking]");
+  if (!isMobile()) {
+    mbInput.disabled = true;
+    $("mb-note").hidden = false;
+    $("method-mb").title = "ใช้ได้บนมือถือ บนคอมพิวเตอร์เลือกพร้อมเพย์แล้วสแกนด้วยแอปธนาคาร";
+  }
+  const methodValue = () => form.querySelector("input[name=method]:checked").value;
+  const bankValue = () => form.querySelector("input[name=bank]:checked")?.value || "";
+  form.querySelectorAll("input[name=method]").forEach((el) =>
+    el.addEventListener("change", () => { $("banks").hidden = methodValue() !== "mobile_banking"; }));
 
   // ---------------------------------------------------------------- text OR voice
   // A donation carries either a typed message or a voice clip, never both.
@@ -276,13 +302,15 @@
     if (!amountOk()) return showError(`กรุณาระบุจำนวนเงิน ${baht(cfg.min_amount)} - ${baht(cfg.max_amount)}`);
     if (!turnstileToken) return showError("กรุณายืนยันว่าไม่ใช่บอท");
 
-    const method = form.querySelector("input[name=method]:checked").value;
+    const method = methodValue();
+    if (method === "mobile_banking" && !bankValue()) return showError("กรุณาเลือกธนาคาร");
     const fd = new FormData();
     fd.append("amount", String(amount));
     fd.append("name", nameInput.value);
     if (mode === "voice" && !voiceBlob) return showError("กรุณาอัดเสียงก่อน หรือเปลี่ยนเป็นพิมพ์ข้อความ");
     fd.append("message", mode === "text" ? msgInput.value : "");
     fd.append("method", method);
+    if (method === "mobile_banking") fd.append("bank", bankValue());
     fd.append("mobile", isMobile() ? "1" : "0");
     fd.append("cf-turnstile-response", turnstileToken);
     if (mode === "voice") fd.append("voice", voiceBlob, "voice");
@@ -295,8 +323,8 @@
       const data = await r.json().catch(() => ({}));
       if (!r.ok || typeof data.id !== "string") throw new Error(data.error || "เกิดข้อผิดพลาด กรุณาลองใหม่");
       if (data.kind === "redirect") {
-        if (typeof data.url !== "string" || !data.url.startsWith("https://pay.omise.co/")) throw new Error("เกิดข้อผิดพลาด กรุณาลองใหม่");
-        payBtn.textContent = "กำลังเปิดแอป TrueMoney…";
+        if (!safeRedirect(data.url, method)) throw new Error("เกิดข้อผิดพลาด กรุณาลองใหม่");
+        payBtn.textContent = method === "mobile_banking" ? "กำลังเปิดแอปธนาคาร…" : "กำลังเปิดแอป TrueMoney…";
         window.location.assign(data.url);
         return;
       }
@@ -311,6 +339,16 @@
     if (window.turnstile && turnstileId !== null) window.turnstile.reset(turnstileId);
     validate();
   });
+
+  // Mirrors omise::safe_redirect on the server: Omise's page, or (Mobile
+  // Banking only) a bank-app deep link such as scbeasy://… — never web/script URLs.
+  function safeRedirect(url, method) {
+    if (typeof url !== "string") return false;
+    if (url.startsWith("https://pay.omise.co/")) return true;
+    if (method !== "mobile_banking") return false;
+    const m = /^([a-z][a-z0-9+.-]{1,39}):\/\/\S+$/i.exec(url);
+    return !!m && !["http", "https", "javascript", "data", "file", "blob", "vbscript", "ftp", "ws", "wss"].includes(m[1].toLowerCase());
+  }
 
   function isMobile() {
     return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||

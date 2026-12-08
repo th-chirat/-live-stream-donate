@@ -63,7 +63,8 @@ async fn route(req: Request, env: &Env) -> Result<Response> {
     }
 
     let resp = match (method, path.as_str()) {
-        (Method::Get, "/api/config") => config(env)?,
+        (Method::Get, "/api/config") => config(env).await?,
+        (Method::Get, "/api/avatar") => avatar(env).await?,
         (Method::Post, "/api/donate") => donate(req, env).await?,
         (Method::Post, "/webhook/omise") => omise_webhook(req, env).await?,
         (Method::Get, p) if p.starts_with("/api/donation/") => {
@@ -77,6 +78,10 @@ async fn route(req: Request, env: &Env) -> Result<Response> {
         (Method::Get, p) if p.starts_with("/api/voice/") => voice(req, env).await?,
         (Method::Get, p) if p.starts_with("/api/tts/") => tts_audio(req, env).await?,
         (Method::Get, "/api/admin/donations") => admin_list(req, env).await?,
+        (Method::Get, "/api/admin/settings") => admin_get_settings(req, env).await?,
+        (Method::Post, "/api/admin/settings") => admin_save_settings(req, env).await?,
+        (Method::Put, "/api/admin/avatar") => admin_put_avatar(req, env).await?,
+        (Method::Delete, "/api/admin/avatar") => admin_delete_avatar(req, env).await?,
         (Method::Post, "/api/admin/replay") => admin_replay(req, env).await?,
         (Method::Post, "/api/admin/skip") => admin_broadcast(req, env, json!({ "type": "skip" })).await?,
         (Method::Post, "/api/admin/test") => {
@@ -93,22 +98,31 @@ async fn route(req: Request, env: &Env) -> Result<Response> {
 
 // ---------------------------------------------------------------- public API
 
-fn config(env: &Env) -> Result<Response> {
-    let presets: Vec<i64> = var_str(env, "PRESETS", "20,50,100,300,500")
+async fn config(env: &Env) -> Result<Response> {
+    let s = load_settings(env).await;
+    // Quick-pick chips below the minimum would only produce an error.
+    let mut presets: Vec<i64> = var_str(env, "PRESETS", "20,50,100,300,500")
         .split(',')
-        .filter_map(|s| s.trim().parse().ok())
+        .filter_map(|v| v.trim().parse().ok())
+        .filter(|p| *p >= s.min_amount && *p <= s.max_amount)
         .collect();
+    if presets.is_empty() {
+        presets.push(s.min_amount);
+    }
     let mut resp = Response::from_json(&json!({
-        "streamer_name": var_str(env, "STREAMER_NAME", "Streamer"),
+        "streamer_name": s.streamer_name,
+        "avatar_url": s.avatar_url(),
         "tagline": var_str(env, "STREAMER_TAGLINE", ""),
-        "min_amount": min_amount(env),
-        "max_amount": var_num(env, "MAX_AMOUNT", 20000),
+        "min_amount": s.min_amount,
+        "max_amount": s.max_amount,
         "presets": presets,
+        "voice_enabled": s.voice_enabled,
         "max_voice_seconds": var_num(env, "MAX_VOICE_SECONDS", 5),
         "max_voice_bytes": var_num(env, "MAX_VOICE_BYTES", 150_000),
         "turnstile_site_key": var_str(env, "TURNSTILE_SITE_KEY", ""),
     }))?;
-    resp.headers_mut().set("Cache-Control", "public, max-age=60")?;
+    // Short, so changes made in /admin show up on the donate page quickly.
+    resp.headers_mut().set("Cache-Control", "public, max-age=15")?;
     Ok(resp)
 }
 
@@ -135,8 +149,8 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
     };
     let field = |k: &str| form.get_field(k).unwrap_or_default();
 
-    let min = min_amount(env);
-    let max = var_num(env, "MAX_AMOUNT", 20000);
+    let settings = load_settings(env).await;
+    let (min, max) = (settings.min_amount, settings.max_amount);
     let amount: i64 = match field("amount").trim().parse() {
         Ok(a) if a >= min && a <= max => a,
         _ => return json_error(400, &format!("จำนวนเงินต้องอยู่ระหว่าง ฿{min} - ฿{max}")),
@@ -147,10 +161,16 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
     }
     let message = clean_text(&field("message"), 200);
     let has_voice_file = matches!(form.get("voice"), Some(FormEntry::File(f)) if f.size() > 0);
+    if has_voice_file && !settings.voice_enabled {
+        return json_error(400, "ตอนนี้สตรีมเมอร์ปิดรับข้อความเสียง กรุณาพิมพ์ข้อความแทน");
+    }
     if has_voice_file && !message.is_empty() {
         return json_error(400, "เลือกได้อย่างเดียว: ข้อความหรือข้อความเสียง");
     }
-    let method = omise::Method::parse(&field("method"), field("mobile") == "1");
+    let method = match omise::Method::parse(&field("method"), &field("bank"), field("mobile") == "1") {
+        Ok(m) => m,
+        Err(msg) => return json_error(400, msg),
+    };
 
     // Bot protection (verified server-side; the widget alone proves nothing).
     let ip = req.headers().get("CF-Connecting-IP")?;
@@ -203,8 +223,7 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
     .run()
     .await?;
 
-    let streamer = var_str(env, "STREAMER_NAME", "Streamer");
-    let description = format!("สนับสนุน {streamer}");
+    let description = format!("สนับสนุน {}", settings.streamer_name);
     let return_uri = format!("{public_url}/thanks?d={id}");
     let key = secret(env, "OMISE_SECRET_KEY")?;
     let charge = match omise::create_charge(&key, method, amount, &id, &return_uri, &description, now).await {
@@ -226,13 +245,13 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
         .run()
         .await?;
 
-    // QR flows stay on our page; the TrueMoney app flow goes to Omise's page.
+    // QR flows stay on our page; app flows (TrueMoney / bank) are redirected.
     let body = match (charge.qr_uri.is_some(), charge.authorize_uri) {
         (true, _) | (false, None) => json!({
             "id": id, "kind": "qr", "method": method.label(),
             "amount": amount, "expires_at": charge.expires_at_ms,
         }),
-        (false, Some(url)) => json!({ "id": id, "kind": "redirect", "url": url }),
+        (false, Some(url)) => json!({ "id": id, "kind": "redirect", "url": url, "method": method.label() }),
     };
     json_response(200, &body)
 }
@@ -303,7 +322,8 @@ async fn settle(env: &Env, row: &PendingRow) -> Result<&'static str> {
                 .await?
                 .results::<PaidRow>()?;
             if let Some(paid) = rows.first() {
-                if let Err(e) = broadcast(env, &alert_json(paid)).await {
+                let settings = load_settings(env).await;
+                if let Err(e) = broadcast(env, &alert_json(paid, &settings)).await {
                     // Payment is recorded; the streamer can replay from /admin.
                     console_error!("broadcast failed: {e}");
                 }
@@ -419,14 +439,17 @@ async fn donation_qr(env: &Env, id: &str) -> Result<Response> {
     }
 }
 
-fn alert_json(row: &PaidRow) -> serde_json::Value {
+/// What the overlay shows. Banned words are hidden here, at display time, so
+/// words added later also apply to replays; voice clips stay silent while the
+/// streamer has voice messages switched off.
+fn alert_json(row: &PaidRow, s: &Settings) -> serde_json::Value {
     json!({
         "type": "donation",
         "id": row.id,
-        "name": row.name,
+        "name": s.shown(&row.name),
         "amount": row.amount,
-        "message": row.message,
-        "voice": row.has_voice == 1,
+        "message": s.shown(&row.message),
+        "voice": row.has_voice == 1 && s.voice_enabled,
     })
 }
 
@@ -458,6 +481,9 @@ async fn voice(req: Request, env: &Env) -> Result<Response> {
         .unwrap_or(false);
     if !overlay_ok && !admin_ok {
         return json_error(401, "unauthorized");
+    }
+    if !admin_ok && !load_settings(env).await.voice_enabled {
+        return json_error(404, "not found");
     }
     let paid = env
         .d1("DB")?
@@ -509,26 +535,28 @@ async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
         return json_error(503, "tts not configured");
     }
 
+    let text = if id == "test" {
+        tts::alert_text(TEST_NAME, TEST_AMOUNT, TEST_MESSAGE, true)
+    } else {
+        let row = env
+            .d1("DB")?
+            .prepare("SELECT name, message, amount, has_voice FROM donations WHERE id = ?1 AND status = 'paid'")
+            .bind(&[id.clone().into()])?
+            .first::<TtsRow>(None)
+            .await?;
+        let Some(r) = row else {
+            return json_error(404, "not found");
+        };
+        let s = load_settings(env).await;
+        tts::alert_text(&s.spoken(&r.name), r.amount, &s.spoken(&r.message), r.has_voice != 1)
+    };
+
     let kv = env.kv("VOICE")?;
-    let ck = tts::cache_key(&id, &voice);
+    let ck = tts::cache_key(&id, &voice, &text);
     let cached = kv.get(&ck).bytes().await?;
     let bytes = match cached {
         Some(b) => b,
         None => {
-            let text = if id == "test" {
-                tts::alert_text(TEST_NAME, TEST_AMOUNT, TEST_MESSAGE, true)
-            } else {
-                let row = env
-                    .d1("DB")?
-                    .prepare("SELECT name, message, amount, has_voice FROM donations WHERE id = ?1 AND status = 'paid'")
-                    .bind(&[id.clone().into()])?
-                    .first::<TtsRow>(None)
-                    .await?;
-                let Some(r) = row else {
-                    return json_error(404, "not found");
-                };
-                tts::alert_text(&r.name, r.amount, &r.message, r.has_voice != 1)
-            };
             match tts::synthesize(&api_key, &voice, &text).await {
                 Ok(b) => {
                     // Contains the donor's name/message: expires like voice clips.
@@ -594,7 +622,7 @@ async fn admin_replay(mut req: Request, env: &Env) -> Result<Response> {
         .await?;
     match row {
         Some(r) => {
-            broadcast(env, &alert_json(&r)).await?;
+            broadcast(env, &alert_json(&r, &load_settings(env).await)).await?;
             json_response(200, &json!({ "ok": true }))
         }
         None => json_error(404, "not found"),
@@ -609,12 +637,245 @@ async fn admin_broadcast(req: Request, env: &Env, msg: serde_json::Value) -> Res
     json_response(200, &json!({ "ok": true, "overlays": delivered }))
 }
 
+
+// ------------------------------------------------------------------ settings
+
+const MAX_STREAMER_NAME: usize = 40;
+const MAX_AVATAR_BYTES: usize = 200 * 1024;
+const MAX_BANNED_WORDS: usize = 300;
+const MAX_BANNED_CHARS: usize = 50;
+
+/// Streamer-editable settings (D1 `settings` table) over wrangler.toml defaults.
+struct Settings {
+    streamer_name: String,
+    min_amount: i64,
+    max_amount: i64,
+    /// `updated_at` of the stored avatar, used to bust caches; None = no avatar.
+    avatar_ver: Option<i64>,
+    /// Donors may record a voice clip (the streamer can switch this off).
+    voice_enabled: bool,
+    /// Banned words as the streamer typed them (shown in /admin).
+    banned_words: Vec<String>,
+    /// The same words folded for matching (see util::fold_word).
+    banned_folded: Vec<String>,
+}
+
+impl Settings {
+    fn avatar_url(&self) -> Option<String> {
+        self.avatar_ver.map(|v| format!("/api/avatar?v={v}"))
+    }
+
+    /// For the screen: banned words become ***.
+    fn shown(&self, text: &str) -> String {
+        mask_banned(text, &self.banned_folded, "***")
+    }
+
+    /// For the read-out: banned words are skipped entirely.
+    fn spoken(&self, text: &str) -> String {
+        mask_banned(text, &self.banned_folded, " ")
+    }
+}
+
+#[derive(Deserialize)]
+struct SettingRow {
+    key: String,
+    value: String,
+    updated_at: f64,
+}
+
+/// Never fails: a D1 hiccup (or a missing migration) falls back to the defaults
+/// instead of taking the donate page down.
+async fn load_settings(env: &Env) -> Settings {
+    let max = var_num(env, "MAX_AMOUNT", 20000).max(omise::MIN_BAHT);
+    let mut s = Settings {
+        streamer_name: var_str(env, "STREAMER_NAME", "Streamer"),
+        min_amount: var_num(env, "MIN_AMOUNT", 20),
+        max_amount: max,
+        avatar_ver: None,
+        voice_enabled: true,
+        banned_words: Vec::new(),
+        banned_folded: Vec::new(),
+    };
+    // The avatar's bytes are not needed here, only whether it exists and its version.
+    let rows = async {
+        env.d1("DB")?
+            .prepare(
+                "SELECT key, CASE WHEN key = 'avatar' THEN '' ELSE value END AS value, updated_at
+                 FROM settings
+                 WHERE key IN ('streamer_name', 'min_amount', 'avatar', 'voice_enabled', 'banned_words')",
+            )
+            .all()
+            .await?
+            .results::<SettingRow>()
+    }
+    .await;
+    match rows {
+        Ok(rows) => {
+            for r in rows {
+                match r.key.as_str() {
+                    "streamer_name" if !r.value.is_empty() => s.streamer_name = r.value,
+                    "min_amount" => s.min_amount = r.value.parse().unwrap_or(s.min_amount),
+                    "avatar" => s.avatar_ver = Some(r.updated_at as i64),
+                    "voice_enabled" => s.voice_enabled = r.value != "0",
+                    "banned_words" => s.banned_words = serde_json::from_str(&r.value).unwrap_or_default(),
+                    _ => {}
+                }
+            }
+        }
+        Err(e) => console_error!("settings: {e}"),
+    }
+    // Omise rejects PromptPay / TrueMoney charges under ฿20, so never go lower.
+    s.min_amount = s.min_amount.clamp(omise::MIN_BAHT, max);
+    s.banned_folded = s.banned_words.iter().map(|w| fold_word(w)).filter(|w| !w.is_empty()).collect();
+    s
+}
+
+async fn put_setting(env: &Env, key: &str, value: String) -> Result<()> {
+    env.d1("DB")?
+        .prepare(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(&[key.into(), value.into(), (now_ms() as f64).into()])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// Public: the streamer's profile picture. Re-sniffed on every read, so the
+/// Content-Type can only ever be one of three image types.
+async fn avatar(env: &Env) -> Result<Response> {
+    let hex_data = env
+        .d1("DB")?
+        .prepare("SELECT value FROM settings WHERE key = 'avatar'")
+        .first::<String>(Some("value"))
+        .await?;
+    let Some(bytes) = hex_data.and_then(|h| hex::decode(h).ok()) else {
+        return json_error(404, "not found");
+    };
+    let Some(ct) = sniff_image(&bytes) else {
+        return json_error(404, "not found");
+    };
+    let mut resp = Response::from_bytes(bytes)?;
+    resp.headers_mut().set("Content-Type", ct)?;
+    // The URL carries ?v=<updated_at>, so a new picture gets a new URL.
+    resp.headers_mut().set("Cache-Control", "public, max-age=86400")?;
+    Ok(resp)
+}
+
+async fn admin_get_settings(req: Request, env: &Env) -> Result<Response> {
+    if !is_admin(&req, env)? {
+        return json_error(401, "unauthorized");
+    }
+    let s = load_settings(env).await;
+    json_response(
+        200,
+        &json!({
+            "streamer_name": s.streamer_name,
+            "min_amount": s.min_amount,
+            "min_allowed": omise::MIN_BAHT,
+            "max_amount": s.max_amount,
+            "max_name_chars": MAX_STREAMER_NAME,
+            "avatar_url": s.avatar_url(),
+            "voice_enabled": s.voice_enabled,
+            "banned_words": s.banned_words,
+            "max_banned_words": MAX_BANNED_WORDS,
+            "max_banned_chars": MAX_BANNED_CHARS,
+        }),
+    )
+}
+
+/// Every field is optional: each part of the admin page saves only its own.
+#[derive(Deserialize)]
+struct SettingsBody {
+    streamer_name: Option<String>,
+    min_amount: Option<i64>,
+    voice_enabled: Option<bool>,
+    banned_words: Option<Vec<String>>,
+}
+
+async fn admin_save_settings(mut req: Request, env: &Env) -> Result<Response> {
+    if !is_admin(&req, env)? {
+        return json_error(401, "unauthorized");
+    }
+    let body: SettingsBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_error(400, "ข้อมูลไม่ถูกต้อง"),
+    };
+    // Validate everything first, then write, so a bad field changes nothing.
+    let mut writes: Vec<(&str, String)> = Vec::new();
+    if let Some(n) = body.streamer_name {
+        let name = clean_text(&n, MAX_STREAMER_NAME);
+        if name.is_empty() {
+            return json_error(400, "กรุณาใส่ชื่อสตรีม");
+        }
+        writes.push(("streamer_name", name));
+    }
+    if let Some(min) = body.min_amount {
+        let max = var_num(env, "MAX_AMOUNT", 20000).max(omise::MIN_BAHT);
+        if min < omise::MIN_BAHT || min > max {
+            return json_error(400, &format!("ยอดขั้นต่ำต้องอยู่ระหว่าง ฿{} - ฿{max}", omise::MIN_BAHT));
+        }
+        writes.push(("min_amount", min.to_string()));
+    }
+    if let Some(on) = body.voice_enabled {
+        writes.push(("voice_enabled", if on { "1" } else { "0" }.to_string()));
+    }
+    if let Some(list) = body.banned_words {
+        let mut words: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for w in list {
+            let w = clean_text(&w, MAX_BANNED_CHARS);
+            let f = fold_word(&w);
+            if f.is_empty() || seen.contains(&f) {
+                continue;
+            }
+            seen.push(f);
+            words.push(w);
+        }
+        if words.len() > MAX_BANNED_WORDS {
+            return json_error(400, &format!("ใส่คำต้องห้ามได้สูงสุด {MAX_BANNED_WORDS} คำ"));
+        }
+        writes.push(("banned_words", serde_json::to_string(&words)?));
+    }
+    for (k, v) in writes {
+        put_setting(env, k, v).await?;
+    }
+    admin_get_settings(req, env).await
+}
+
+async fn admin_put_avatar(mut req: Request, env: &Env) -> Result<Response> {
+    if !is_admin(&req, env)? {
+        return json_error(401, "unauthorized");
+    }
+    let len: usize = match req.headers().get("Content-Length")?.and_then(|v| v.parse().ok()) {
+        Some(n) => n,
+        None => return json_error(411, "คำขอไม่ถูกต้อง"),
+    };
+    if len > MAX_AVATAR_BYTES {
+        return json_error(413, "รูปใหญ่เกินไป (สูงสุด 200 KB)");
+    }
+    let bytes = req.bytes().await?;
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return json_error(413, "รูปใหญ่เกินไป (สูงสุด 200 KB)");
+    }
+    if sniff_image(&bytes).is_none() {
+        return json_error(400, "รองรับเฉพาะรูป PNG, JPEG หรือ WebP");
+    }
+    put_setting(env, "avatar", hex::encode(&bytes)).await?;
+    admin_get_settings(req, env).await
+}
+
+async fn admin_delete_avatar(req: Request, env: &Env) -> Result<Response> {
+    if !is_admin(&req, env)? {
+        return json_error(401, "unauthorized");
+    }
+    env.d1("DB")?.prepare("DELETE FROM settings WHERE key = 'avatar'").run().await?;
+    admin_get_settings(req, env).await
+}
+
 // -------------------------------------------------------------------- helpers
 
-/// Omise rejects PromptPay / TrueMoney charges under ฿20, so never go lower.
-fn min_amount(env: &Env) -> i64 {
-    var_num(env, "MIN_AMOUNT", 20).max(omise::MIN_BAHT)
-}
 
 /// How long cached spoken-alert MP3s are kept, in seconds (KV expiration_ttl).
 fn retention_secs(env: &Env) -> u64 {

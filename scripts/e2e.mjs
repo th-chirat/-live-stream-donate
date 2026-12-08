@@ -181,6 +181,29 @@ check("failed payment -> expired, no alert", (await waitStatus(C.body.id, "expir
   check("late genuine payment still reaches the screen", alerts().some((m) => m.id === phone.body.id) && (await status(phone.body.id)) === "paid");
 }
 
+// ---- Mobile Banking (phone only: Omise sends the donor into the bank's app)
+{
+  const fdFor = (bank, mobile) => { const fd = donateForm({ method: "mobile_banking", mobile }); if (bank) fd.append("bank", bank); return fd; };
+  const desk = await post(fdFor("scb", false));
+  check("Mobile Banking refused on computer", desk.status === 400);
+  const nobank = await post(fdFor("", true));
+  check("Mobile Banking needs a known bank", nobank.status === 400 && (await post(fdFor("evilbank", true))).status === 400
+    && (await post(fdFor("bbl", true))).status === 400);
+  for (const bank of ["kbank", "scb", "ktb"]) {
+    const r = await post(fdFor(bank, true));
+    const b = await r.json();
+    const ch = r.status === 200 ? await chargeFor(b.id) : null;
+    check(`Mobile Banking ${bank} -> redirect to bank app flow`, r.status === 200 && b.kind === "redirect" && b.url.startsWith("https://pay.omise.co/")
+      && ch?.source?.type === `mobile_banking_${bank}`, JSON.stringify(b).slice(0, 100));
+    if (bank === "kbank" && ch) {
+      await omise("POST", `/charges/${ch.id}/mark_as_paid`);
+      await fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.complete", data: { object: "charge", id: ch.id } }) });
+      await wait(1000);
+      check("Mobile Banking payment reaches the screen", (await status(b.id)) === "paid" && alerts().some((m) => m.id === b.id));
+    }
+  }
+}
+
 // ---- voice access
 {
   const ok = await fetch(`${BASE}/api/voice/${A.body.id}?key=${encodeURIComponent(vars.OVERLAY_KEY)}`);
@@ -201,6 +224,93 @@ check("failed payment -> expired, no alert", (await waitStatus(C.body.id, "expir
   await fetch(BASE + "/api/admin/skip", { method: "POST", headers: auth });
   await wait(500);
   check("skip message delivered", inbox.some((m) => m.type === "skip"));
+}
+
+// ---- bank logos
+{
+  const r = await fetch(BASE + "/static/banks/kbank.png");
+  check("bank logo served as PNG", r.status === 200 && r.headers.get("content-type") === "image/png");
+  check("removed banks have no logo", (await fetch(BASE + "/static/banks/bbl.png")).status === 404);
+}
+
+// ---- admin settings (profile picture, stream name, minimum) — restored afterwards
+{
+  const auth = { Authorization: "Bearer " + vars.ADMIN_KEY };
+  const json = { ...auth, "Content-Type": "application/json" };
+  const cfg = async () => (await fetch(BASE + "/api/config")).json();
+  const save = (body) => fetch(BASE + "/api/admin/settings", { method: "POST", headers: json, body: JSON.stringify(body) });
+  const putAvatar = (bytes, type = "image/png") =>
+    fetch(BASE + "/api/admin/avatar", { method: "PUT", headers: { ...auth, "Content-Type": type }, body: bytes });
+
+  check("settings refuse without key",
+    (await fetch(BASE + "/api/admin/settings")).status === 401
+    && (await fetch(BASE + "/api/admin/settings", { method: "POST", body: "{}" })).status === 401
+    && (await fetch(BASE + "/api/admin/avatar", { method: "PUT", body: new Uint8Array(20) })).status === 401
+    && (await fetch(BASE + "/api/admin/avatar", { method: "DELETE" })).status === 401);
+
+  const before = await (await fetch(BASE + "/api/admin/settings", { headers: auth })).json();
+  const r1 = await save({ streamer_name: "  ช่องทดสอบ‮ ", min_amount: 50 });
+  const c1 = await cfg();
+  check("saved name and minimum show on the donate page", r1.status === 200 && c1.streamer_name === "ช่องทดสอบ" && c1.min_amount === 50,
+    JSON.stringify([c1.streamer_name, c1.min_amount]));
+  check("quick-pick amounts respect the new minimum", c1.presets.length > 0 && c1.presets.every((p) => p >= 50), String(c1.presets));
+  const low = await post(donateForm({ amount: "30" }));
+  check("donation below the new minimum refused", low.status === 400);
+  check("minimum below Omise's ฿20 refused", (await save({ streamer_name: "x", min_amount: 5 })).status === 400);
+  check("minimum above maximum refused", (await save({ streamer_name: "x", min_amount: 99_999_999 })).status === 400);
+  check("empty stream name refused", (await save({ streamer_name: "   ", min_amount: 50 })).status === 400);
+  check("non-number minimum refused", (await save({ streamer_name: "x", min_amount: "50; DROP" })).status === 400);
+
+  const png = fs.readFileSync(new URL("../public/banks/scb.png", import.meta.url));
+  check("SVG avatar refused", (await putAvatar(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), "image/svg+xml")).status === 400);
+  check("oversized avatar refused", (await putAvatar(new Uint8Array(300 * 1024))).status === 413);
+  const up = await putAvatar(png);
+  const c2 = await cfg();
+  const img = c2.avatar_url ? await fetch(BASE + c2.avatar_url) : null;
+  const got = img ? Buffer.from(await img.arrayBuffer()) : Buffer.alloc(0);
+  check("avatar uploaded and served", up.status === 200 && img?.status === 200 && img.headers.get("content-type") === "image/png"
+    && img.headers.get("x-content-type-options") === "nosniff" && got.equals(png));
+  const del = await fetch(BASE + "/api/admin/avatar", { method: "DELETE", headers: auth });
+  check("avatar removed", del.status === 200 && (await cfg()).avatar_url === null && (await fetch(BASE + "/api/avatar")).status === 404);
+
+  await save({ streamer_name: before.streamer_name, min_amount: before.min_amount });
+  if (before.avatar_url) console.log("note: an avatar existed before the test and was removed");
+
+  // Banned words: hidden on screen (also on replay), kept in the admin list.
+  const rb = await save({ banned_words: ["คำหยาบ", " Bad ", "bad", "  ", "x".repeat(80)] });
+  const sb = await rb.json();
+  check("banned words saved, trimmed and de-duplicated", rb.status === 200
+    && JSON.stringify(sb.banned_words) === JSON.stringify(["คำหยาบ", "Bad", "x".repeat(50)]), JSON.stringify(sb.banned_words));
+  check("too many banned words refused", (await save({ banned_words: Array.from({ length: 301 }, (_, i) => "w" + i) })).status === 400);
+  const D = await donate({ name: "b a d guy", message: "นี่คือคำ หยาบ นะ", method: "promptpay" });
+  const chD = await chargeFor(D.body.id);
+  await omise("POST", `/charges/${chD.id}/mark_as_paid`);
+  await fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.complete", data: { object: "charge", id: chD.id } }) });
+  await wait(1000);
+  const aD = alerts().find((m) => m.id === D.body.id);
+  check("banned words hidden on the stream alert", aD?.name === "*** guy" && aD?.message === "นี่คือ*** นะ", JSON.stringify([aD?.name, aD?.message]));
+  const listD = await (await fetch(BASE + "/api/admin/donations", { headers: auth })).json();
+  check("admin list keeps the original text", listD.donations.some((d) => d.id === D.body.id && d.message === "นี่คือคำ หยาบ นะ"));
+  await save({ banned_words: [] });
+  inbox.length = 0;
+  await fetch(BASE + "/api/admin/replay", { method: "POST", headers: json, body: JSON.stringify({ id: D.body.id }) });
+  await wait(500);
+  check("replay uses the current list (word removed -> shown again)", alerts().some((m) => m.id === D.body.id && m.message === "นี่คือคำ หยาบ นะ"));
+  await save({ banned_words: before.banned_words });
+
+  // Voice messages switched off.
+  await save({ voice_enabled: false });
+  check("config tells the page voice is off", (await cfg()).voice_enabled === false);
+  check("voice clip refused while voice is off", (await post(donateForm({ voice: webm }))).status === 400);
+  check("text donation still works while voice is off", (await post(donateForm({ message: "hi" }))).status === 200);
+  check("overlay can't fetch clips while voice is off",
+    (await fetch(`${BASE}/api/voice/${A.body.id}?key=${encodeURIComponent(vars.OVERLAY_KEY)}`)).status === 404);
+  inbox.length = 0;
+  await fetch(BASE + "/api/admin/replay", { method: "POST", headers: json, body: JSON.stringify({ id: A.body.id }) });
+  await wait(500);
+  check("replayed voice donation plays without its clip", alerts().some((m) => m.id === A.body.id && m.voice === false));
+  await save({ voice_enabled: before.voice_enabled });
+  check("voice back on after test", (await cfg()).voice_enabled === before.voice_enabled);
 }
 
 ws.close();

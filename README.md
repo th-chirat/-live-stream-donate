@@ -1,22 +1,22 @@
 # Stream Donate — live-stream donation alerts (Rust on Cloudflare Workers)
 
 A self-hosted donation page for Thai live streamers (TikTok / YouTube via OBS).
-Viewers pay with **PromptPay** or **TrueMoney Wallet**, attach a **text or voice message**,
+Viewers pay with **PromptPay**, **TrueMoney Wallet** or **Mobile Banking**, attach a **text or voice message**,
 and the alert pops up on stream — with confetti and a natural Thai read-out — only after the
 payment is verified.
 
-> เว็บรับโดเนทสำหรับสตรีมเมอร์ไทย: ผู้ชมจ่ายผ่านพร้อมเพย์ / TrueMoney พร้อมข้อความหรือข้อความเสียง
+> เว็บรับโดเนทสำหรับสตรีมเมอร์ไทย: ผู้ชมจ่ายผ่านพร้อมเพย์ / TrueMoney / Mobile Banking พร้อมข้อความหรือข้อความเสียง
 > แล้วการ์ดแจ้งเตือนขึ้นจอ OBS ทันทีที่ระบบยืนยันว่าเงินเข้าจริง — คู่มือติดตั้งภาษาไทยอยู่[ด้านล่าง](#คู่มือติดตั้ง-ภาษาไทย)
 
 ## Highlights
 
 - **Backend in Rust** compiled to WebAssembly ([workers-rs](https://github.com/cloudflare/workers-rs)), running on Cloudflare's edge — no servers to manage, fits in the free tier.
-- **Payments via Omise (Opn Payments)**: PromptPay QR, TrueMoney QR (desktop) and TrueMoney app hand-off (mobile). The QR is rendered on our own page, which polls for the result and flips to "thank you" by itself.
+- **Payments via Omise (Opn Payments)**: PromptPay QR, TrueMoney QR (desktop), TrueMoney app hand-off (mobile) and Mobile Banking for Krungthai, KBank and SCB (phone only: the donor confirms in their bank app; redirect targets are allow-listed on server and client). The QR is rendered on our own page, which polls for the result and flips to "thank you" by itself.
 - **Payment verification never trusts the client or the webhook** — the Worker re-reads every charge from the payment API with its secret key before an alert can fire (details below).
 - **Real-time OBS overlay** over WebSocket through a Durable Object (hibernation API): dark "liquid glass" card, animated rainbow rim, canvas confetti that scales with the amount, adjustable size/position.
 - **Thai text-to-speech that OBS can actually capture**: alerts are synthesized server-side with Google Cloud TTS (Chirp3-HD voices), cached in Workers KV, and played through a normal `<audio>` element. Falls back to the browser's voice if not configured.
 - **Voice messages** recorded in the browser (MediaRecorder), validated by magic bytes, limited to 5 seconds, stored privately in Workers KV and deleted 10 minutes after payment (`expiration_ttl`), once it has played on stream.
-- Text *or* voice (not both), dark mode, mobile-friendly layout, admin page (replay / skip an alert / test the overlay).
+- Text *or* voice (not both), dark mode, mobile-friendly layout, admin page (replay / skip an alert / test the overlay, and change the profile picture, stream name, minimum donation, banned words and voice-message on/off without redeploying).
 
 ## How it works
 
@@ -24,7 +24,7 @@ payment is verified.
 Viewer ─ /  (form + recorder + Turnstile)
    │  POST /api/donate ─► validate, store voice in KV, insert "pending" row in D1
    ▼
-Omise creates a PromptPay / TrueMoney charge ─► QR shown on our page (mobile: TrueMoney app opens)
+Omise creates a PromptPay / TrueMoney / Mobile Banking charge ─► QR on our page (mobile: TrueMoney or bank app opens)
    │  POST /webhook/omise  (just a hint)   +   page polls /api/donation/<id>/status
    ▼
 Worker GETs the charge from api.omise.co with the secret key ─► all checks pass?
@@ -47,7 +47,7 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 - **Exactly-once alerts.** A single atomic `UPDATE … WHERE status IN ('pending','expired') … RETURNING` decides who broadcasts, so a webhook and a poll racing each other can't double-alert. Late-but-genuine payments still alert instead of silently disappearing.
 - **Rate limiting** of payment look-ups (1 per 3 s per donation), Turnstile verified server-side, CSRF protection via strict `Origin` check.
 - **XSS-proof rendering.** Strict per-page CSP with no inline scripts; donor text is inserted with `textContent` only; control, bidi-override and zero-width characters are stripped so messages can't spoof the screen.
-- **Private media.** Voice clips and TTS audio require the overlay or admin key and exist only for paid donations; uploads are checked by magic bytes, not `Content-Type`.
+- **Private media.** Voice clips and TTS audio require the overlay or admin key and exist only for paid donations; uploads are checked by magic bytes, not `Content-Type`. The profile picture accepts PNG / JPEG / WebP only (never SVG) and is re-encoded in the browser, which strips EXIF location data.
 - **Secrets** live only in Cloudflare secrets / a git-ignored `.dev.vars`; comparisons are constant-time; a missing secret fails closed. IDs are 128-bit CSPRNG values.
 - **Hardening headers**: HSTS, `Referrer-Policy: no-referrer` (keeps the overlay key out of referrers), `frame-ancestors 'none'`, `nosniff`, Permissions-Policy (microphone only on the donate page).
 - **Privacy & cost control**: voice clips are deleted `VOICE_KEEP_MINUTES` after payment and generated speech after `TTS_RETENTION_DAYS`; unpaid rows are cleaned up; each donation is synthesized at most once per voice.
@@ -55,7 +55,7 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 ## Testing
 
 - `cargo test --lib` — unit tests for the payment verdict logic, id validation, text sanitizing, audio sniffing, base64 and TTS text building.
-- `node scripts/e2e.mjs` — 41 end-to-end checks against a local Worker and the Omise **test mode** API: paid via poll, paid via webhook only, forged webhook, someone else's charge, wrong amount, failed payment, payment after QR expiry, TrueMoney flows, CSRF, minimum amount, text+voice rejection, voice access control, overlay socket auth, admin endpoints.
+- `node scripts/e2e.mjs` — 72 end-to-end checks against a local Worker and the Omise **test mode** API: paid via poll, paid via webhook only, forged webhook, someone else's charge, wrong amount, failed payment, payment after QR expiry, TrueMoney and Mobile Banking flows, CSRF, minimum amount, text+voice rejection, voice access control, overlay socket auth, admin endpoints, admin settings (validation, avatar type and size limits, banned-word masking incl. replays, voice switch).
 
 ## Tech stack
 
@@ -67,13 +67,14 @@ Rust · WebAssembly · Cloudflare Workers / D1 / KV / Durable Objects / Turnstil
 
 ### ช่องทางชำระเงิน: Omise (Opn Payments)
 
-รับเฉพาะ **พร้อมเพย์** และ **TrueMoney Wallet** (ไม่รับบัตร จึงไม่มีปัญหา chargeback) ยอดขั้นต่ำ ฿20 (ขั้นต่ำของ Omise)
+รับ **พร้อมเพย์**, **TrueMoney Wallet** และ **Mobile Banking** (ไม่รับบัตร จึงไม่มีปัญหา chargeback) ยอดขั้นต่ำ ฿20 (ขั้นต่ำของ Omise)
 
 | ช่องทาง | ผู้ชมจ่ายยังไง |
 |---|---|
 | พร้อมเพย์ | สแกน QR ด้วยแอปธนาคารใดก็ได้ (บนมือถือกด "บันทึกรูป QR" แล้วเลือกรูปจากแอปธนาคาร) |
 | TrueMoney (มือถือ) | กดแล้วเปิดแอป TrueMoney ให้อัตโนมัติ |
 | TrueMoney (คอม) | สแกน QR ด้วยแอป TrueMoney |
+| Mobile Banking (มือถือเท่านั้น) | เลือกธนาคาร (กรุงไทย, กสิกร, ไทยพาณิชย์) แล้วเปิดแอปธนาคารให้กดยืนยัน บนคอมจะกดไม่ได้ ให้ใช้พร้อมเพย์แทน |
 
 ค่าธรรมเนียมและเงื่อนไขให้เช็คที่ omise.co/pricing และสอบถาม Omise ก่อนเปิดใช้จริง
 
@@ -90,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 
 ### 1. เตรียมบัญชี
 1. Cloudflare account (ฟรี) + โดเมน (หรือใช้ `*.workers.dev`)
-2. Omise account → ยืนยันตัวตน + ผูกบัญชีธนาคาร → ขอ Omise เปิด PromptPay และ TrueMoney Wallet
+2. Omise account → ยืนยันตัวตน + ผูกบัญชีธนาคาร → ขอ Omise เปิด PromptPay, TrueMoney Wallet และ Mobile Banking (ขอแยกทีละธนาคาร)
 3. Cloudflare Dashboard → **Turnstile → Add widget** ใส่โดเมนของคุณ จะได้ *Site key* และ *Secret key*
 4. (ไม่บังคับ) Google Cloud → เปิด **Cloud Text-to-Speech API** สำหรับเสียงอ่านใน OBS (ดูข้อ 4)
 
@@ -175,7 +176,7 @@ Omise Dashboard → **Webhooks** → ใส่ URL `https://<โดเมน>/we
 **ห้ามโชว์ URL overlay บนจอ** ถ้าหลุดให้เปลี่ยน `OVERLAY_KEY` แล้วอัปเดต OBS
 
 ### 8. หน้าจัดการ
-`https://<โดเมน>/admin` ใส่ ADMIN_KEY → ดูรายการโดเนท, ฟังเสียงก่อน, แสดงซ้ำ, **ข้ามข้อความที่กำลังแสดง** และปุ่ม "ส่งแจ้งเตือนทดสอบ"
+`https://<โดเมน>/admin` ใส่ ADMIN_KEY → ดูรายการโดเนท, ฟังเสียงก่อน, แสดงซ้ำ, **ข้ามข้อความที่กำลังแสดง**, ปุ่ม "ส่งแจ้งเตือนทดสอบ" และ **ตั้งค่าหน้าโดเนท**: เปลี่ยนรูปโปรไฟล์ ชื่อสตรีม ยอดโดเนทขั้นต่ำ (ไม่ต่ำกว่า ฿20), **คำต้องห้าม** (ซ่อนเป็น *** บนจอและไม่อ่านออกเสียง จับได้แม้มีเว้นวรรคหรือจุดคั่น) และ **เปิด/ปิดรับข้อความเสียง** มีผลทันทีโดยไม่ต้อง deploy ใหม่
 
 ### แนะนำเพิ่มเติม (ตั้งใน Cloudflare Dashboard)
 1. **Cloudflare Access** ครอบ `/admin*` และ `/api/admin/*` เป็นชั้นที่ 2

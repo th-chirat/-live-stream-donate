@@ -65,6 +65,68 @@ fn is_invisible_format(c: char) -> bool {
         '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
+/// One character as the banned-word matcher sees it: lower case, with spaces,
+/// punctuation and invisible characters dropped, so "b a.d" still matches "bad".
+fn fold(c: char) -> Option<char> {
+    if c.is_whitespace() || c.is_control() || is_invisible_format(c) || c.is_ascii_punctuation()
+        || matches!(c, '‘' | '’' | '“' | '”' | '…' | '·' | '•' | '–' | '—' | '¯')
+    {
+        return None;
+    }
+    Some(c.to_lowercase().next().unwrap_or(c))
+}
+
+/// The matching form of a banned word ("" if nothing matchable is left).
+pub fn fold_word(word: &str) -> String {
+    word.chars().filter_map(fold).collect()
+}
+
+/// Replace every banned word in `text` with `repl` (one `repl` per hidden run).
+/// `banned` must already be folded with `fold_word`. Substring match on purpose:
+/// Thai has no spaces between words, so word boundaries can't be used.
+pub fn mask_banned(text: &str, banned: &[String], repl: &str) -> String {
+    if banned.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut folded = Vec::with_capacity(chars.len());
+    let mut origin = Vec::with_capacity(chars.len()); // folded index -> chars index
+    for (i, &c) in chars.iter().enumerate() {
+        if let Some(f) = fold(c) {
+            folded.push(f);
+            origin.push(i);
+        }
+    }
+    let mut hide = vec![false; chars.len()];
+    for word in banned {
+        let w: Vec<char> = word.chars().collect();
+        if w.is_empty() || w.len() > folded.len() {
+            continue;
+        }
+        for start in 0..=folded.len() - w.len() {
+            if folded[start..start + w.len()] == w[..] {
+                for h in &mut hide[origin[start]..=origin[start + w.len() - 1]] {
+                    *h = true;
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut hiding = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if hide[i] {
+            if !hiding {
+                out.push_str(repl);
+            }
+            hiding = true;
+        } else {
+            hiding = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Identify audio by magic bytes; never trust the client's Content-Type.
 pub fn sniff_audio(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
@@ -78,6 +140,23 @@ pub fn sniff_audio(bytes: &[u8]) -> Option<&'static str> {
     }
     if &bytes[4..8] == b"ftyp" {
         return Some("audio/mp4");
+    }
+    None
+}
+
+/// Profile pictures: PNG, JPEG or WebP only (never SVG, which can carry script).
+pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
     }
     None
 }
@@ -173,5 +252,30 @@ mod tests {
         assert_eq!(sniff_audio(b"OggS\0\0\0\0\0\0\0\0"), Some("audio/ogg"));
         assert_eq!(sniff_audio(b"\0\0\0\x20ftypM4A "), Some("audio/mp4"));
         assert_eq!(sniff_audio(b"<html><script>"), None);
+    }
+
+    #[test]
+    fn masks_banned_words() {
+        let banned: Vec<String> = ["Bad", "คำหยาบ", "s p a m"].iter().map(|w| fold_word(w)).collect();
+        assert_eq!(banned, vec!["bad", "คำหยาบ", "spam"]);
+        assert_eq!(mask_banned("hello BAD world", &banned, "***"), "hello *** world");
+        assert_eq!(mask_banned("b.a.d and b a d", &banned, "***"), "*** and ***");
+        assert_eq!(mask_banned("นี่คือคำหยาบนะ", &banned, "***"), "นี่คือ***นะ");
+        assert_eq!(mask_banned("คำ\u{200B}หยาบ", &banned, "***"), "***");
+        assert_eq!(mask_banned("spamspam!", &banned, "***"), "***!");
+        assert_eq!(mask_banned("badคำหยาบ", &banned, ""), "");
+        assert_eq!(mask_banned("all good", &banned, "***"), "all good");
+        assert_eq!(mask_banned("anything", &[], "***"), "anything");
+        assert_eq!(fold_word(" . - "), "");
+    }
+
+    #[test]
+    fn sniffs_images() {
+        assert_eq!(sniff_image(b"\x89PNG\r\n\x1a\n\0\0\0\0"), Some("image/png"));
+        assert_eq!(sniff_image(b"\xFF\xD8\xFF\xE0\0\0\0\0\0\0\0\0"), Some("image/jpeg"));
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff_image(b"<svg onload=alert(1)>"), None);
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WAVEfmt "), None);
+        assert_eq!(sniff_image(b"\x89PNG"), None);
     }
 }

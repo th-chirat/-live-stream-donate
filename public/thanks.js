@@ -1,5 +1,5 @@
 "use strict";
-// Landing page after the TrueMoney app flow (Omise redirects here with ?d=<donation id>).
+// Landing page after an app flow, TrueMoney or Mobile Banking (Omise redirects here with ?d=<donation id>).
 // It only *shows* the status; the server decides by asking Omise directly.
 (() => {
   const $ = (id) => document.getElementById(id);

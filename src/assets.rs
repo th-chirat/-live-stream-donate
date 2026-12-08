@@ -48,7 +48,7 @@ pub fn serve(method: &Method, path: &str, env: &Env) -> Result<Option<Response>>
         "/admin" => page(
             include_str!("../public/admin.html"),
             format!(
-                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; \
                  connect-src 'self'; media-src blob:; {base}"
             ),
             None,
@@ -61,8 +61,19 @@ pub fn serve(method: &Method, path: &str, env: &Env) -> Result<Option<Response>>
         "/static/overlay.js" => file(include_str!("../public/overlay.js"), "text/javascript; charset=utf-8"),
         "/static/admin.js" => file(include_str!("../public/admin.js"), "text/javascript; charset=utf-8"),
         "/favicon.svg" => file(include_str!("../public/favicon.svg"), "image/svg+xml"),
+        "/static/banks/ktb.png" => image(include_bytes!("../public/banks/ktb.png")),
+        "/static/banks/kbank.png" => image(include_bytes!("../public/banks/kbank.png")),
+        "/static/banks/scb.png" => image(include_bytes!("../public/banks/scb.png")),
         _ => Ok(None),
     }
+}
+
+/// Bank logos: never change, so the browser may keep them for a day.
+fn image(body: &'static [u8]) -> Result<Option<Response>> {
+    let mut r = Response::from_bytes(body.to_vec())?;
+    r.headers_mut().set("Content-Type", "image/png")?;
+    r.headers_mut().set("Cache-Control", "public, max-age=86400")?;
+    Ok(Some(harden(r, None)))
 }
 
 fn file(body: &'static str, content_type: &str) -> Result<Option<Response>> {

@@ -18,8 +18,15 @@ pub fn valid_voice(v: &str) -> bool {
     (2..=24).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-pub fn cache_key(id: &str, voice: &str) -> String {
-    format!("tts/{id}/{voice}")
+/// Keyed by the text too, so editing the banned-word list re-synthesizes.
+pub fn cache_key(id: &str, voice: &str, text: &str) -> String {
+    // FNV-1a: not for security, only to tell texts apart.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("tts/{id}/{voice}/{h:016x}")
 }
 
 /// What the overlay reads: "<name> สนับสนุน <amount> บาท" + the text message.

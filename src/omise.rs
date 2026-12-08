@@ -14,6 +14,25 @@ pub const PAY_WINDOW_S: i64 = 15 * 60;
 /// Omise's minimum charge (checked against the API: ฿10–19 are rejected).
 pub const MIN_BAHT: i64 = 20;
 
+/// Thai banks supported by Omise "Mobile Banking" (pay inside the bank's app).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bank {
+    Kbank,
+    Scb,
+    Ktb,
+}
+
+impl Bank {
+    fn parse(s: &str) -> Option<Bank> {
+        Some(match s {
+            "kbank" => Bank::Kbank,
+            "scb" => Bank::Scb,
+            "ktb" => Bank::Ktb,
+            _ => return None,
+        })
+    }
+}
+
 /// Which Omise source to create for each donor choice.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Method {
@@ -22,29 +41,60 @@ pub enum Method {
     TrueMoneyApp,
     /// TrueMoney on a computer: QR to scan with the TrueMoney app.
     TrueMoneyQr,
+    /// Phone only: Omise redirects into the chosen bank's app.
+    MobileBanking(Bank),
 }
 
 impl Method {
-    pub fn parse(method: &str, mobile: bool) -> Method {
-        match (method, mobile) {
+    /// `Err` holds a message for the donor.
+    pub fn parse(method: &str, bank: &str, mobile: bool) -> std::result::Result<Method, &'static str> {
+        Ok(match (method, mobile) {
             ("truemoney", true) => Method::TrueMoneyApp,
             ("truemoney", false) => Method::TrueMoneyQr,
+            // The bank app must be on the same device, so computers use the PromptPay QR.
+            ("mobile_banking", false) => return Err("Mobile Banking ใช้ได้บนมือถือเท่านั้น บนคอมพิวเตอร์เลือกพร้อมเพย์แล้วสแกนด้วยแอปธนาคารได้เลย"),
+            ("mobile_banking", true) => Method::MobileBanking(Bank::parse(bank).ok_or("กรุณาเลือกธนาคาร")?),
             _ => Method::PromptPay,
-        }
+        })
     }
     pub fn source_type(self) -> &'static str {
         match self {
             Method::PromptPay => "promptpay",
             Method::TrueMoneyApp => "truemoney_jumpapp",
             Method::TrueMoneyQr => "truemoney_qr",
+            Method::MobileBanking(Bank::Kbank) => "mobile_banking_kbank",
+            Method::MobileBanking(Bank::Scb) => "mobile_banking_scb",
+            Method::MobileBanking(Bank::Ktb) => "mobile_banking_ktb",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Method::PromptPay => "promptpay",
             Method::TrueMoneyApp | Method::TrueMoneyQr => "truemoney",
+            // Stored per bank so /admin shows which app was used.
+            Method::MobileBanking(_) => self.source_type(),
         }
     }
+}
+
+/// Where we may send the donor's browser. Omise's hosted page always; for
+/// Mobile Banking, live mode may also hand back a bank-app deep link
+/// (e.g. `scbeasy://...`), which is fine, but never a web or script URL.
+pub fn safe_redirect(uri: &str, method: Method) -> bool {
+    if uri.starts_with("https://pay.omise.co/") {
+        return true;
+    }
+    if !matches!(method, Method::MobileBanking(_)) {
+        return false;
+    }
+    let Some((scheme, rest)) = uri.split_once("://") else { return false };
+    let scheme = scheme.to_ascii_lowercase();
+    !rest.is_empty()
+        && (2..=40).contains(&scheme.len())
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+        && !matches!(scheme.as_str(), "http" | "https" | "javascript" | "data" | "file" | "blob" | "vbscript" | "ftp" | "ws" | "wss")
+        && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub struct NewCharge {
@@ -110,7 +160,7 @@ pub async fn create_charge(
         .map(str::to_string);
     let authorize_uri = body["authorize_uri"]
         .as_str()
-        .filter(|u| u.starts_with("https://pay.omise.co/"))
+        .filter(|u| safe_redirect(u, method))
         .map(str::to_string);
     if qr_uri.is_none() && authorize_uri.is_none() {
         return Err(Error::RustError("omise: no QR or authorize uri".into()));
@@ -268,6 +318,33 @@ mod tests {
         assert!(!is_charge_id("chrg_test_../../account"));
         assert!(!is_charge_id("src_test_abcdefgh123"));
         assert!(!is_charge_id("chrg_test_"));
+    }
+
+    #[test]
+    fn methods() {
+        assert_eq!(Method::parse("promptpay", "", false), Ok(Method::PromptPay));
+        assert_eq!(Method::parse("anything", "", true), Ok(Method::PromptPay));
+        assert_eq!(Method::parse("truemoney", "", true), Ok(Method::TrueMoneyApp));
+        assert_eq!(Method::parse("mobile_banking", "scb", true), Ok(Method::MobileBanking(Bank::Scb)));
+        assert_eq!(Method::parse("mobile_banking", "scb", true).unwrap().source_type(), "mobile_banking_scb");
+        assert!(Method::parse("mobile_banking", "scb", false).is_err());
+        assert!(Method::parse("mobile_banking", "evil", true).is_err());
+    }
+
+    #[test]
+    fn redirects() {
+        let mb = Method::MobileBanking(Bank::Kbank);
+        assert!(safe_redirect("https://pay.omise.co/payments/x/authorize", Method::TrueMoneyApp));
+        assert!(safe_redirect("https://pay.omise.co/payments/x/authorize", mb));
+        assert!(safe_redirect("scbeasy://payments/x?y=1", mb));
+        assert!(!safe_redirect("scbeasy://payments/x", Method::TrueMoneyApp));
+        assert!(!safe_redirect("https://evil.example/", mb));
+        assert!(!safe_redirect("http://pay.omise.co/x", mb));
+        assert!(!safe_redirect("javascript://%0aalert(1)", mb));
+        assert!(!safe_redirect("JavaScript://x", mb));
+        assert!(!safe_redirect("data://x", mb));
+        assert!(!safe_redirect("kplus://", mb));
+        assert!(!safe_redirect("kplus://a b", mb));
     }
 
     #[test]

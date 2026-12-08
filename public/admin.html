@@ -23,13 +23,64 @@
 
   <main class="admin" id="panel" hidden>
     <div class="admin-head">
-      <h1>รายการโดเนท</h1>
+      <h1>จัดการโดเนท</h1>
       <div class="toolbar">
         <button class="btn" id="btn-test" type="button">ส่งแจ้งเตือนทดสอบ</button>
         <button class="btn danger" id="btn-skip" type="button">ข้ามข้อความที่กำลังแสดง</button>
         <button class="btn" id="btn-logout" type="button">ออกจากระบบ</button>
       </div>
     </div>
+    <section class="settings" aria-labelledby="settings-h">
+      <h2 id="settings-h">ตั้งค่าหน้าโดเนท</h2>
+      <div class="set-avatar">
+        <div class="avatar avatar-lg" id="set-avatar" aria-hidden="true">S</div>
+        <div>
+          <div class="toolbar">
+            <label class="btn" for="set-avatar-file" tabindex="0" id="set-avatar-pick">เปลี่ยนรูปโปรไฟล์</label>
+            <input id="set-avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+            <button class="btn danger" id="set-avatar-remove" type="button" hidden>ลบรูป</button>
+          </div>
+          <p class="hint">PNG, JPEG หรือ WebP ระบบจะตัดเป็นสี่เหลี่ยมจัตุรัสและย่อขนาดให้เอง</p>
+        </div>
+      </div>
+      <form id="settings-form" class="set-form" novalidate>
+        <label class="set-field">
+          <span>ชื่อสตรีม</span>
+          <span class="group"><input id="set-name" type="text" autocomplete="off" required></span>
+        </label>
+        <label class="set-field">
+          <span>ยอดโดเนทขั้นต่ำ (บาท)</span>
+          <span class="group"><input id="set-min" type="number" inputmode="numeric" step="1" required></span>
+          <span class="hint" id="set-min-hint"></span>
+        </label>
+        <div><button class="btn primary" type="submit" id="set-save">บันทึก</button></div>
+      </form>
+      <p class="status" id="settings-status" role="status"></p>
+
+      <div class="set-part">
+        <label class="switch">
+          <input type="checkbox" id="set-voice" role="switch">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span>เปิดรับข้อความเสียง</span>
+        </label>
+        <p class="hint">ปิดแล้ว คนโดเนทจะพิมพ์ข้อความได้อย่างเดียว และเสียงที่ยังไม่ได้เล่นจะไม่ถูกเล่นบนจอสตรีม</p>
+        <p class="status" id="voice-status" role="status"></p>
+      </div>
+
+      <div class="set-part">
+        <h3>คำต้องห้าม</h3>
+        <p class="hint">คำเหล่านี้จะถูกซ่อนเป็น *** บนจอสตรีม และจะไม่ถูกอ่านออกเสียง ทั้งในชื่อและข้อความ (รวมถึงตอนกดแสดงซ้ำ)
+          ระบบจับแม้มีเว้นวรรคหรือจุดคั่น เช่น ห้าม "bad" จะจับ "b a d" และ "b.a.d" ด้วย</p>
+        <form class="ban-add" id="ban-form" novalidate>
+          <span class="group"><input id="ban-input" type="text" autocomplete="off" placeholder="พิมพ์คำ (หลายคำคั่นด้วย , )" aria-label="คำต้องห้าม"></span>
+          <button class="btn" type="submit">เพิ่ม</button>
+        </form>
+        <div class="ban-list" id="ban-list" aria-live="polite"></div>
+        <p class="status" id="ban-status" role="status"></p>
+      </div>
+    </section>
+
+    <h2 class="list-h">รายการโดเนท</h2>
     <div class="list" id="list"></div>
     <p class="status" id="status"></p>
   </main>
