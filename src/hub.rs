@@ -28,11 +28,16 @@ impl DurableObject for OverlayHub {
             }
             (Method::Post, "/broadcast") => {
                 let body = req.text().await?;
-                let sockets = self.state.get_websockets();
-                for ws in &sockets {
-                    let _ = ws.send_with_str(&body);
+                // Count only sockets that took the message; a dead one is closed.
+                let mut delivered = 0;
+                for ws in self.state.get_websockets() {
+                    if ws.send_with_str(&body).is_ok() {
+                        delivered += 1;
+                    } else {
+                        let _ = ws.close(Some(1011), Some("send failed"));
+                    }
                 }
-                Response::from_json(&serde_json::json!({ "delivered": sockets.len() }))
+                Response::from_json(&serde_json::json!({ "delivered": delivered }))
             }
             _ => Response::error("not found", 404),
         }
@@ -49,12 +54,34 @@ impl DurableObject for OverlayHub {
     }
 
     async fn websocket_close(&self, ws: WebSocket, code: usize, _reason: String, _clean: bool) -> Result<()> {
-        let code = if code == 1005 || code == 1006 { 1000 } else { code as u16 };
-        let _ = ws.close(Some(code), Some("bye"));
+        let _ = ws.close(Some(close_code(code)), Some("bye"));
         Ok(())
     }
 
     async fn websocket_error(&self, _ws: WebSocket, _error: Error) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Echo the peer's close code only when it is one we may send; reserved codes
+/// (1004-1006, 1015) and anything out of range would make close() throw.
+fn close_code(code: usize) -> u16 {
+    match code {
+        1000..=1003 | 1007..=1014 | 3000..=4999 => code as u16,
+        _ => 1000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::close_code;
+
+    #[test]
+    fn close_codes() {
+        assert_eq!(close_code(1001), 1001);
+        assert_eq!(close_code(4000), 4000);
+        for bad in [0, 999, 1004, 1005, 1006, 1015, 2000, 5000, 70000] {
+            assert_eq!(close_code(bad), 1000, "{bad}");
+        }
     }
 }

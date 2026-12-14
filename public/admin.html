@@ -80,8 +80,17 @@
       </div>
     </section>
 
-    <h2 class="list-h">รายการโดเนท</h2>
+    <div class="list-head">
+      <h2 class="list-h">รายการโดเนท</h2>
+      <div class="tabs" role="tablist" aria-label="สถานะ">
+        <button type="button" class="tab" role="tab" data-status="paid" aria-selected="true">จ่ายแล้ว</button>
+        <button type="button" class="tab" role="tab" data-status="pending" aria-selected="false">รอจ่าย</button>
+        <button type="button" class="tab" role="tab" data-status="expired" aria-selected="false">ไม่สำเร็จ/หมดเวลา</button>
+      </div>
+    </div>
+    <p class="hint" id="list-hint" hidden>ถ้าผู้ชมบอกว่าโอนแล้วแต่ไม่ขึ้นจอ กด "ตรวจกับ Omise" ระบบจะถามสถานะจริงทันที ถ้าจ่ายแล้วจะขึ้นจอให้เอง</p>
     <div class="list" id="list"></div>
+    <div class="more"><button class="btn" id="btn-more" type="button" hidden>โหลดเพิ่ม</button></div>
     <p class="status" id="status"></p>
   </main>
 </body>

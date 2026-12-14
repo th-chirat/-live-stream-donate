@@ -14,6 +14,8 @@ form_urlencoded = "1"
 subtle = "2.6"
 hex = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
+hmac = "0.12"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = "s"

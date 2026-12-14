@@ -1,7 +1,7 @@
 //! Static pages compiled into the Worker, each served with its own strict CSP.
 //! No inline scripts anywhere, so script-src never needs 'unsafe-inline'.
 
-use crate::util::{harden, var_str};
+use crate::util::{harden, public_url};
 use worker::*;
 
 const TURNSTILE: &str = "https://challenges.cloudflare.com";
@@ -34,7 +34,7 @@ pub fn serve(method: &Method, path: &str, env: &Env) -> Result<Option<Response>>
             None,
         ),
         "/overlay" => {
-            let public = var_str(env, "PUBLIC_URL", "");
+            let public = public_url(env);
             let ws = public.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
             page(
                 include_str!("../public/overlay.html"),

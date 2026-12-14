@@ -62,8 +62,23 @@ async fn route(req: Request, env: &Env) -> Result<Response> {
         return Ok(resp);
     }
 
+    // Per-IP rate limits, before any work (or any guess at a key) is done.
+    let limiter = match (&method, path.as_str()) {
+        (Method::Post, "/api/donate") => Some("LIMIT_DONATE"),
+        (Method::Post, "/webhook/omise") => Some("LIMIT_WEBHOOK"),
+        (_, p) if p.starts_with("/api/admin/") || p == "/api/overlay/token" => Some("LIMIT_AUTH"),
+        _ if req.headers().has("Authorization")? => Some("LIMIT_AUTH"),
+        _ => None,
+    };
+    if let Some(binding) = limiter {
+        if over_limit(env, binding, &req).await {
+            return Ok(harden(json_error(429, "ส่งคำขอถี่เกินไป กรุณารอสักครู่แล้วลองใหม่")?, None));
+        }
+    }
+
     let resp = match (method, path.as_str()) {
         (Method::Get, "/api/config") => config(env).await?,
+        (Method::Post, "/api/overlay/token") => overlay_token_issue(req, env).await?,
         (Method::Get, "/api/avatar") => avatar(env).await?,
         (Method::Post, "/api/donate") => donate(req, env).await?,
         (Method::Post, "/webhook/omise") => omise_webhook(req, env).await?,
@@ -83,6 +98,7 @@ async fn route(req: Request, env: &Env) -> Result<Response> {
         (Method::Put, "/api/admin/avatar") => admin_put_avatar(req, env).await?,
         (Method::Delete, "/api/admin/avatar") => admin_delete_avatar(req, env).await?,
         (Method::Post, "/api/admin/replay") => admin_replay(req, env).await?,
+        (Method::Post, "/api/admin/recheck") => admin_recheck(req, env).await?,
         (Method::Post, "/api/admin/skip") => admin_broadcast(req, env, json!({ "type": "skip" })).await?,
         (Method::Post, "/api/admin/test") => {
             let test = json!({
@@ -127,7 +143,7 @@ async fn config(env: &Env) -> Result<Response> {
 }
 
 async fn donate(mut req: Request, env: &Env) -> Result<Response> {
-    let public_url = var_str(env, "PUBLIC_URL", "");
+    let public_url = public_url(env);
 
     // CSRF: only our own page may post here.
     let origin = req.headers().get("Origin")?.unwrap_or_default();
@@ -235,15 +251,27 @@ async fn donate(mut req: Request, env: &Env) -> Result<Response> {
         }
     };
 
-    db.prepare("UPDATE donations SET charge_id = ?1, qr_uri = ?2, expires_at = ?3 WHERE id = ?4")
-        .bind(&[
-            charge.id.into(),
-            charge.qr_uri.clone().map(Into::into).unwrap_or(worker::wasm_bindgen::JsValue::NULL),
-            (charge.expires_at_ms as f64).into(),
-            id.clone().into(),
-        ])?
-        .run()
-        .await?;
+    // The donor only gets the QR / app link after this succeeds, so a failure
+    // here can never leave money paid against a row we can't match. One retry
+    // covers a transient D1 error; the webhook can also match by metadata.
+    let save = || async {
+        db.prepare("UPDATE donations SET charge_id = ?1, qr_uri = ?2, expires_at = ?3 WHERE id = ?4")
+            .bind(&[
+                charge.id.clone().into(),
+                charge.qr_uri.clone().map(Into::into).unwrap_or(worker::wasm_bindgen::JsValue::NULL),
+                (charge.expires_at_ms as f64).into(),
+                id.clone().into(),
+            ])?
+            .run()
+            .await
+    };
+    if let Err(e) = save().await {
+        console_error!("save charge id (retrying): {e}");
+        if let Err(e) = save().await {
+            console_error!("save charge id: {e}");
+            return json_error(502, "ระบบชำระเงินขัดข้อง กรุณาลองใหม่อีกครั้ง");
+        }
+    }
 
     // QR flows stay on our page; app flows (TrueMoney / bank) are redirected.
     let body = match (charge.qr_uri.is_some(), charge.authorize_uri) {
@@ -347,12 +375,11 @@ async fn settle(env: &Env, row: &PendingRow) -> Result<&'static str> {
     }
 }
 
-async fn load_pending(env: &Env, sql: &str, arg: &str) -> Result<Option<PendingRow>> {
-    env.d1("DB")?.prepare(sql).bind(&[arg.into()])?.first::<PendingRow>(None).await
-}
-
 /// Omise webhook. The body is only a hint ("look at charge X"); we never trust
-/// its contents and re-read the charge from Omise with our secret key.
+/// its contents and re-read the charge from Omise with our secret key. Only
+/// `charge.complete` matters, and each donation is looked up at most once
+/// every CHECK_INTERVAL_MS, so replaying a known charge id cannot be used to
+/// hammer Omise's API (on top of the per-IP limit).
 async fn omise_webhook(mut req: Request, env: &Env) -> Result<Response> {
     let body = req.bytes().await?;
     if body.len() > MAX_WEBHOOK_BYTES {
@@ -363,20 +390,91 @@ async fn omise_webhook(mut req: Request, env: &Env) -> Result<Response> {
         Err(_) => return json_error(400, "bad json"),
     };
     let charge_id = event["data"]["id"].as_str().unwrap_or_default();
-    if event["data"]["object"] != "charge" || !omise::is_charge_id(charge_id) {
+    if event["key"] != "charge.complete" || event["data"]["object"] != "charge" || !omise::is_charge_id(charge_id) {
         return json_response(200, &json!({ "ignored": true }));
     }
-    let row = load_pending(
-        env,
-        "SELECT id, amount, charge_id, expires_at FROM donations
-         WHERE charge_id = ?1 AND status IN ('pending', 'expired')",
-        charge_id,
-    )
-    .await?;
+
+    let mut row = claim_check(env, "charge_id = ?2", charge_id).await?;
+    if row.is_none() {
+        // Checked a moment ago (or a flood of replays): wait one interval and
+        // try once more, so a genuine event right after a poll isn't lost.
+        if row_exists(env, "charge_id = ?1", charge_id).await? {
+            Delay::from(std::time::Duration::from_millis(CHECK_INTERVAL_MS as u64 + 200)).await;
+            row = claim_check(env, "charge_id = ?2", charge_id).await?;
+        } else {
+            // The charge id may not be saved yet: match by the donation id in
+            // the charge's metadata, but only after Omise confirms it.
+            return webhook_by_metadata(env, &event, charge_id).await;
+        }
+    }
     if let Some(row) = row {
         // An Omise outage returns 500 so Omise retries the webhook later.
         settle(env, &row).await?;
     }
+    json_response(200, &json!({ "received": true }))
+}
+
+/// Take the right to ask Omise about one open donation (pending or expired),
+/// at most once per CHECK_INTERVAL_MS. `cond` uses ?2 for `arg`.
+async fn claim_check(env: &Env, cond: &str, arg: &str) -> Result<Option<PendingRow>> {
+    let now = now_ms();
+    env.d1("DB")?
+        .prepare(format!(
+            "UPDATE donations SET checked_at = ?1
+             WHERE {cond} AND status IN ('pending', 'expired') AND charge_id IS NOT NULL
+               AND (checked_at IS NULL OR checked_at < ?3)
+             RETURNING id, amount, charge_id, expires_at"
+        ))
+        .bind(&[(now as f64).into(), arg.into(), ((now - CHECK_INTERVAL_MS) as f64).into()])?
+        .first::<PendingRow>(None)
+        .await
+}
+
+async fn row_exists(env: &Env, cond: &str, arg: &str) -> Result<bool> {
+    Ok(env
+        .d1("DB")?
+        .prepare(format!("SELECT 1 AS ok FROM donations WHERE {cond} AND status IN ('pending', 'expired')"))
+        .bind(&[arg.into()])?
+        .first::<serde_json::Value>(None)
+        .await?
+        .is_some())
+}
+
+/// Webhook for a charge whose id we haven't stored yet (create_charge returned
+/// but saving the id failed or hasn't happened). The donation id comes from the
+/// untrusted body, so the charge is fetched from Omise and must name that
+/// donation and amount before its id is attached.
+async fn webhook_by_metadata(env: &Env, event: &serde_json::Value, charge_id: &str) -> Result<Response> {
+    let ignored = json_response(200, &json!({ "ignored": true }));
+    let donation_id = event["data"]["metadata"]["donation_id"].as_str().unwrap_or_default();
+    if !is_valid_id(donation_id) {
+        return ignored;
+    }
+    let now = now_ms();
+    let db = env.d1("DB")?;
+    let row = db
+        .prepare(
+            "UPDATE donations SET checked_at = ?1
+             WHERE id = ?2 AND status = 'pending' AND charge_id IS NULL
+               AND (checked_at IS NULL OR checked_at < ?3)
+             RETURNING id, amount",
+        )
+        .bind(&[(now as f64).into(), donation_id.into(), ((now - CHECK_INTERVAL_MS) as f64).into()])?
+        .first::<serde_json::Value>(None)
+        .await?;
+    let Some(row) = row else { return ignored };
+    let amount = row["amount"].as_i64().unwrap_or(-1);
+    let key = secret(env, "OMISE_SECRET_KEY")?;
+    let charge = omise::get_charge(&key, charge_id).await?;
+    if matches!(omise::verdict(&charge, donation_id, charge_id, amount), omise::Verdict::Reject) {
+        return ignored;
+    }
+    db.prepare("UPDATE donations SET charge_id = ?1 WHERE id = ?2 AND charge_id IS NULL")
+        .bind(&[charge_id.into(), donation_id.into()])?
+        .run()
+        .await?;
+    let pending = PendingRow { id: donation_id.to_string(), amount, charge_id: Some(charge_id.to_string()), expires_at: None };
+    settle(env, &pending).await?;
     json_response(200, &json!({ "received": true }))
 }
 
@@ -455,9 +553,30 @@ fn alert_json(row: &PaidRow, s: &Settings) -> serde_json::Value {
 
 // --------------------------------------------------------------- overlay side
 
+/// The overlay trades OVERLAY_KEY (in a POST body, never a URL) for a token
+/// that expires, and uses only the token in URLs.
+async fn overlay_token_issue(mut req: Request, env: &Env) -> Result<Response> {
+    #[derive(Deserialize)]
+    struct Body {
+        key: String,
+    }
+    let given = req.json::<Body>().await.map(|b| b.key).unwrap_or_default();
+    if !secret_eq(&given, &secret(env, "OVERLAY_KEY")?) {
+        return json_error(401, "unauthorized");
+    }
+    let exp = now_ms() + OVERLAY_TOKEN_TTL_MS;
+    let mut resp = json_response(200, &json!({ "token": overlay_token(&given, exp), "expires_at": exp }))?;
+    resp.headers_mut().set("Cache-Control", "no-store")?;
+    Ok(resp)
+}
+
+fn overlay_ok(req: &Request, env: &Env) -> bool {
+    let token = query_param(req, "t").unwrap_or_default();
+    overlay_token_ok(&secret(env, "OVERLAY_KEY").unwrap_or_default(), &token, now_ms())
+}
+
 async fn overlay_socket(req: Request, env: &Env) -> Result<Response> {
-    let key = query_param(&req, "key").unwrap_or_default();
-    if !secret_eq(&key, &secret(env, "OVERLAY_KEY")?) {
+    if !overlay_ok(&req, env) {
         return Response::error("unauthorized", 401);
     }
     let upgrade = req.headers().get("Upgrade")?.unwrap_or_default();
@@ -467,15 +586,13 @@ async fn overlay_socket(req: Request, env: &Env) -> Result<Response> {
     hub_stub(env)?.fetch_with_request(req).await
 }
 
-/// Voice clips are private: overlay key (query, for <audio>) or admin bearer.
+/// Voice clips are private: overlay token (query, for <audio>) or admin bearer.
 async fn voice(req: Request, env: &Env) -> Result<Response> {
     let id = req.path().trim_start_matches("/api/voice/").to_string();
     if !is_valid_id(&id) {
         return json_error(404, "not found");
     }
-    let overlay_ok = query_param(&req, "key")
-        .map(|k| secret_eq(&k, &secret(env, "OVERLAY_KEY").unwrap_or_default()))
-        .unwrap_or(false);
+    let overlay_ok = overlay_ok(&req, env);
     let admin_ok = bearer(&req)
         .map(|k| secret_eq(&k, &secret(env, "ADMIN_KEY").unwrap_or_default()))
         .unwrap_or(false);
@@ -519,8 +636,7 @@ async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
     if id != "test" && !is_valid_id(&id) {
         return json_error(404, "not found");
     }
-    let key = query_param(&req, "key").unwrap_or_default();
-    if !secret_eq(&key, &secret(env, "OVERLAY_KEY")?) {
+    if !overlay_ok(&req, env) {
         return json_error(401, "unauthorized");
     }
     let voice = query_param(&req, "voice")
@@ -548,7 +664,11 @@ async fn tts_audio(req: Request, env: &Env) -> Result<Response> {
             return json_error(404, "not found");
         };
         let s = load_settings(env).await;
-        tts::alert_text(&s.spoken(&r.name), r.amount, &s.spoken(&r.message), r.has_voice != 1)
+        let mut name = s.spoken(&r.name);
+        if name.trim().is_empty() {
+            name = ANONYMOUS.to_string();
+        }
+        tts::alert_text(&name, r.amount, &s.spoken(&r.message), r.has_voice != 1)
     };
 
     let kv = env.kv("VOICE")?;
@@ -582,20 +702,70 @@ fn is_admin(req: &Request, env: &Env) -> Result<bool> {
     Ok(bearer(req).map(|k| secret_eq(&k, &secret(env, "ADMIN_KEY").unwrap_or_default())).unwrap_or(false))
 }
 
+/// `?status=paid|pending|expired` (default paid), newest first, 50 per page;
+/// `?before=<ms>` continues from the previous page's `next`.
 async fn admin_list(req: Request, env: &Env) -> Result<Response> {
     if !is_admin(&req, env)? {
         return json_error(401, "unauthorized");
     }
+    const PAGE: usize = 50;
+    let status = match query_param(&req, "status").as_deref() {
+        Some("pending") => "pending",
+        Some("expired") => "expired",
+        _ => "paid",
+    };
+    let before: f64 = query_param(&req, "before").and_then(|v| v.parse().ok()).unwrap_or(f64::MAX);
     let rows = env
         .d1("DB")?
-        .prepare(
-            "SELECT id, name, message, amount, has_voice, paid_at FROM donations
-             WHERE status = 'paid' ORDER BY paid_at DESC LIMIT 100",
-        )
+        .prepare(format!(
+            "SELECT id, name, message, amount, has_voice, status, method, created_at, paid_at,
+                    COALESCE(paid_at, created_at) AS at
+             FROM donations WHERE status = '{status}' AND COALESCE(paid_at, created_at) < ?1
+             ORDER BY at DESC LIMIT {}",
+            PAGE + 1
+        ))
+        .bind(&[before.into()])?
         .all()
         .await?
         .results::<serde_json::Value>()?;
-    json_response(200, &json!({ "donations": rows }))
+    let more = rows.len() > PAGE;
+    let rows: Vec<_> = rows.into_iter().take(PAGE).collect();
+    let next = if more { rows.last().map(|r| r["at"].clone()) } else { None };
+    json_response(200, &json!({ "donations": rows, "next": next }))
+}
+
+/// "The viewer says they paid but nothing showed up": ask Omise now about a
+/// pending or expired donation (same once-per-interval limit as polling).
+async fn admin_recheck(mut req: Request, env: &Env) -> Result<Response> {
+    if !is_admin(&req, env)? {
+        return json_error(401, "unauthorized");
+    }
+    let body: ReplayBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_error(400, "bad request"),
+    };
+    if !is_valid_id(&body.id) {
+        return json_error(400, "bad id");
+    }
+    match claim_check(env, "id = ?2", &body.id).await? {
+        Some(row) => {
+            settle(env, &row).await?;
+        }
+        None if row_exists(env, "id = ?1", &body.id).await? => {
+            return json_error(429, "เพิ่งตรวจไปเมื่อครู่ รออีก 3 วินาทีแล้วลองใหม่");
+        }
+        None => {}
+    }
+    let status = env
+        .d1("DB")?
+        .prepare("SELECT status FROM donations WHERE id = ?1")
+        .bind(&[body.id.into()])?
+        .first::<String>(Some("status"))
+        .await?;
+    match status {
+        Some(s) => json_response(200, &json!({ "status": s })),
+        None => json_error(404, "not found"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -792,6 +962,10 @@ struct SettingsBody {
     min_amount: Option<i64>,
     voice_enabled: Option<bool>,
     banned_words: Option<Vec<String>>,
+    /// Edit the current list instead of replacing it (two admin tabs can't
+    /// overwrite each other's changes).
+    banned_add: Option<Vec<String>>,
+    banned_remove: Option<Vec<String>>,
 }
 
 async fn admin_save_settings(mut req: Request, env: &Env) -> Result<Response> {
@@ -821,7 +995,22 @@ async fn admin_save_settings(mut req: Request, env: &Env) -> Result<Response> {
     if let Some(on) = body.voice_enabled {
         writes.push(("voice_enabled", if on { "1" } else { "0" }.to_string()));
     }
-    if let Some(list) = body.banned_words {
+    let banned = match (body.banned_words, body.banned_add, body.banned_remove) {
+        (Some(list), _, _) => Some(list),
+        (None, None, None) => None,
+        (None, add, remove) => {
+            let remove: Vec<String> = remove.unwrap_or_default().iter().map(|w| fold_word(w)).collect();
+            let mut list: Vec<String> = load_settings(env)
+                .await
+                .banned_words
+                .into_iter()
+                .filter(|w| !remove.contains(&fold_word(w)))
+                .collect();
+            list.extend(add.unwrap_or_default());
+            Some(list)
+        }
+    };
+    if let Some(list) = banned {
         let mut words: Vec<String> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         for w in list {
@@ -875,6 +1064,25 @@ async fn admin_delete_avatar(req: Request, env: &Env) -> Result<Response> {
 }
 
 // -------------------------------------------------------------------- helpers
+
+/// Per-IP limit via the Workers Rate Limiting API. Fails open if the limiter
+/// itself errors, so a limiter outage never takes donations down.
+async fn over_limit(env: &Env, binding: &str, req: &Request) -> bool {
+    let ip = req.headers().get("CF-Connecting-IP").ok().flatten().unwrap_or_else(|| "unknown".to_string());
+    match env.rate_limiter(binding) {
+        Ok(limiter) => match limiter.limit(format!("{binding}:{ip}")).await {
+            Ok(outcome) => !outcome.success,
+            Err(e) => {
+                console_error!("rate limit {binding}: {e}");
+                false
+            }
+        },
+        Err(e) => {
+            console_error!("rate limit binding {binding}: {e}");
+            false
+        }
+    }
+}
 
 
 /// How long cached spoken-alert MP3s are kept, in seconds (KV expiration_ttl).
@@ -944,11 +1152,6 @@ async fn discard_pending(env: &Env, id: &str) {
 
 // ------------------------------------------------------------- scheduled job
 
-#[derive(Deserialize)]
-struct IdRow {
-    id: String,
-}
-
 #[event(scheduled)]
 async fn scheduled(_ev: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Err(e) = cleanup(&env).await {
@@ -956,17 +1159,44 @@ async fn scheduled(_ev: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     }
 }
 
+/// Omise look-ups per cron run. Each one is a subrequest (plus a possible
+/// broadcast and KV write), and the Free plan allows 50 per invocation.
+const CLEANUP_BATCH: usize = 12;
+
 async fn cleanup(env: &Env) -> Result<()> {
     let db = env.d1("DB")?;
     let now = now_ms();
 
-    // 1. Payments past their QR expiry: ask Omise one last time (catches a
+    // 1. Voice clips expire in KV a few minutes after payment (expire_voice_soon);
+    //    here we just clear the flag so /admin shows the clip is gone.
+    let cutoff = now - voice_keep_secs(env) as i64 * 1000;
+    db.prepare("UPDATE donations SET has_voice = 0 WHERE status = 'paid' AND has_voice = 1 AND paid_at < ?1")
+        .bind(&[(cutoff as f64).into()])?
+        .run()
+        .await?;
+
+    // 2. Forget expired rows after 30 days.
+    db.prepare("DELETE FROM donations WHERE status = 'expired' AND created_at < ?1")
+        .bind(&[((now - 30 * 24 * 60 * 60 * 1000) as f64).into()])?
+        .run()
+        .await?;
+
+    // 3. Payments past their QR expiry: ask Omise one last time (catches a
     //    lost webhook where the donor also closed the page), then give up.
+    //    Rows without a charge never reached Omise and are dropped without a call.
+    db.prepare(
+        "UPDATE donations SET status = 'expired', has_voice = 0
+         WHERE status = 'pending' AND charge_id IS NULL AND created_at < ?1",
+    )
+    .bind(&[((now - omise::PAY_WINDOW_S * 1000) as f64).into()])?
+    .run()
+    .await?;
     let stale = db
-        .prepare(
+        .prepare(format!(
             "SELECT id, amount, charge_id, expires_at FROM donations
-             WHERE status = 'pending' AND COALESCE(expires_at, created_at + ?2) < ?1 LIMIT 200",
-        )
+             WHERE status = 'pending' AND charge_id IS NOT NULL AND COALESCE(expires_at, created_at + ?2) < ?1
+             ORDER BY created_at LIMIT {CLEANUP_BATCH}"
+        ))
         .bind(&[(now as f64).into(), (omise::PAY_WINDOW_S as f64 * 1000.0).into()])?
         .all()
         .await?
@@ -980,31 +1210,9 @@ async fn cleanup(env: &Env) -> Result<()> {
             }
         };
         let deadline = r.expires_at.unwrap_or(0) + PENDING_GRACE_MS;
-        if outcome == "pending" && (r.charge_id.is_none() || now > deadline) {
+        if outcome == "pending" && now > deadline {
             discard_pending(env, &r.id).await;
         }
     }
-
-    // 2. Voice clips expire in KV a few minutes after payment (expire_voice_soon);
-    //    here we just clear the flag so /admin shows the clip is gone.
-    let cutoff = now - voice_keep_secs(env) as i64 * 1000;
-    let old = db
-        .prepare("SELECT id FROM donations WHERE status = 'paid' AND has_voice = 1 AND paid_at < ?1 LIMIT 500")
-        .bind(&[(cutoff as f64).into()])?
-        .all()
-        .await?
-        .results::<IdRow>()?;
-    for r in &old {
-        db.prepare("UPDATE donations SET has_voice = 0 WHERE id = ?1")
-            .bind(&[r.id.clone().into()])?
-            .run()
-            .await?;
-    }
-
-    // 3. Forget expired rows after 30 days.
-    db.prepare("DELETE FROM donations WHERE status = 'expired' AND created_at < ?1")
-        .bind(&[((now - 30 * 24 * 60 * 60 * 1000) as f64).into()])?
-        .run()
-        .await?;
     Ok(())
 }

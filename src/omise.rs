@@ -158,10 +158,17 @@ pub async fn create_charge(
         .as_str()
         .filter(|u| u.starts_with(&format!("{API}/charges/{id}/")))
         .map(str::to_string);
-    let authorize_uri = body["authorize_uri"]
-        .as_str()
-        .filter(|u| safe_redirect(u, method))
-        .map(str::to_string);
+    let authorize_uri = match body["authorize_uri"].as_str() {
+        Some(u) if safe_redirect(u, method) => Some(u.to_string()),
+        Some(u) => {
+            // Live mode may hand out a bank's own https link: log where it
+            // points (scheme + host only) so it can be reviewed and allowed.
+            let target = u.split_once("://").map(|(s, r)| format!("{s}://{}", r.split(['/', '?', '#']).next().unwrap_or(""))).unwrap_or_default();
+            worker::console_error!("authorize_uri refused for {}: {target}", method.label());
+            None
+        }
+        None => None,
+    };
     if qr_uri.is_none() && authorize_uri.is_none() {
         return Err(Error::RustError("omise: no QR or authorize uri".into()));
     }

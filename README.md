@@ -45,7 +45,8 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 
 - **Server-side payment verification.** Webhooks and browser polls are only *signals*. The Worker fetches `GET /charges/<id>` itself and requires: status `successful` and `paid`, the charge id stored at creation, matching `metadata.donation_id`, exact amount, currency THB. Forged webhooks or someone else's charge id do nothing.
 - **Exactly-once alerts.** A single atomic `UPDATE … WHERE status IN ('pending','expired') … RETURNING` decides who broadcasts, so a webhook and a poll racing each other can't double-alert. Late-but-genuine payments still alert instead of silently disappearing.
-- **Rate limiting** of payment look-ups (1 per 3 s per donation), Turnstile verified server-side, CSRF protection via strict `Origin` check.
+- **Rate limiting**: per-IP limits in the Worker (Rate Limiting API) on donations, the webhook and every key check; payment look-ups at most 1 per 3 s per donation (webhook replays included; only `charge.complete` is acted on). Turnstile verified server-side, CSRF protection via strict `Origin` check.
+- **No secrets in URLs.** The OBS overlay takes its key after `#` (never sent to the server) and trades it for a 6-hour HMAC token; only the token appears in WebSocket / audio URLs, so request logs never hold the key.
 - **XSS-proof rendering.** Strict per-page CSP with no inline scripts; donor text is inserted with `textContent` only; control, bidi-override and zero-width characters are stripped so messages can't spoof the screen.
 - **Private media.** Voice clips and TTS audio require the overlay or admin key and exist only for paid donations; uploads are checked by magic bytes, not `Content-Type`. The profile picture accepts PNG / JPEG / WebP only (never SVG) and is re-encoded in the browser, which strips EXIF location data.
 - **Secrets** live only in Cloudflare secrets / a git-ignored `.dev.vars`; comparisons are constant-time; a missing secret fails closed. IDs are 128-bit CSPRNG values.
@@ -55,7 +56,7 @@ Worker GETs the charge from api.omise.co with the secret key ─► all checks p
 ## Testing
 
 - `cargo test --lib` — unit tests for the payment verdict logic, id validation, text sanitizing, audio sniffing, base64 and TTS text building.
-- `node scripts/e2e.mjs` — 72 end-to-end checks against a local Worker and the Omise **test mode** API: paid via poll, paid via webhook only, forged webhook, someone else's charge, wrong amount, failed payment, payment after QR expiry, TrueMoney and Mobile Banking flows, CSRF, minimum amount, text+voice rejection, voice access control, overlay socket auth, admin endpoints, admin settings (validation, avatar type and size limits, banned-word masking incl. replays, voice switch).
+- `node scripts/e2e.mjs` — 91 end-to-end checks against a local Worker and the Omise **test mode** API: paid via poll, paid via webhook only, forged webhook, someone else's charge, wrong amount, failed payment, payment after QR expiry, TrueMoney and Mobile Banking flows, CSRF, minimum amount, text+voice rejection, voice access control, overlay socket auth, admin endpoints, admin settings (validation, avatar type and size limits, banned-word masking incl. replays, voice switch), overlay tokens, webhook event filter / replay burst / metadata fallback, admin re-check, per-IP rate limits, video files posing as voice.
 
 ## Tech stack
 
@@ -155,7 +156,8 @@ Omise Dashboard → **Webhooks** → ใส่ URL `https://<โดเมน>/we
 
 ### 7. ตั้งค่า OBS (หรือ TikTok LIVE Studio → Add source → Link)
 **Sources → + → Browser**
-- URL: `https://<โดเมน>/overlay?key=<OVERLAY_KEY>`
+- URL: `https://<โดเมน>/overlay#key=<OVERLAY_KEY>` — **key อยู่หลังเครื่องหมาย `#`** ส่วนนี้เบราว์เซอร์ไม่ส่งไปที่ server จึงไม่ถูกบันทึกใน log (ตัวเลือกอื่นใส่ก่อน `#` เช่น `/overlay?pos=center&scale=0.8#key=...`)
+- หลังอัปเดตเวอร์ชันใหม่ ให้คลิกขวาที่ source → **Refresh cache of current page**
 - Width 1920, Height 1080
 - ติ๊ก **Control audio via OBS** (เพื่อให้เสียงโดเนทเข้าไลฟ์) และเปิด Audio Monitoring ถ้าอยากได้ยินเอง
 
@@ -168,7 +170,7 @@ Omise Dashboard → **Webhooks** → ใส่ URL `https://<โดเมน>/we
 | `&confetti=0` | ปิดคอนเฟตติ (ค่าเริ่มต้นเปิด จำนวนชิ้นเพิ่มตามยอดเงิน) |
 | `&tts=0` | ปิดเสียงอ่านชื่อ/ยอด/ข้อความ (ค่าเริ่มต้นเปิด) |
 | `&voice=Aoede` | เสียงอ่าน Google Chirp3-HD (เช่น Aoede, Kore, Leda, Zephyr หญิง / Charon, Puck, Orus ชาย) ค่าเริ่มต้นตาม `TTS_VOICE` |
-| `&rate=1.2` | ความเร็วเสียงอ่าน 0.6–1.6 (เฉพาะเสียงสำรองของเบราว์เซอร์) |
+| `&rate=1.2` | ความเร็วเสียงอ่าน 0.6–1.6 |
 | `&demo=1` | แสดงการ์ดตัวอย่างทุก 12 วินาที ไว้จัดขนาด/ตำแหน่ง (ไม่ต้องมี key) — เอาออกก่อนไลฟ์ |
 | `&debug=1` | แสดงสถานะการเชื่อมต่อ ใช้ตอนตั้งค่าเท่านั้น |
 
@@ -176,11 +178,12 @@ Omise Dashboard → **Webhooks** → ใส่ URL `https://<โดเมน>/we
 **ห้ามโชว์ URL overlay บนจอ** ถ้าหลุดให้เปลี่ยน `OVERLAY_KEY` แล้วอัปเดต OBS
 
 ### 8. หน้าจัดการ
-`https://<โดเมน>/admin` ใส่ ADMIN_KEY → ดูรายการโดเนท, ฟังเสียงก่อน, แสดงซ้ำ, **ข้ามข้อความที่กำลังแสดง**, ปุ่ม "ส่งแจ้งเตือนทดสอบ" และ **ตั้งค่าหน้าโดเนท**: เปลี่ยนรูปโปรไฟล์ ชื่อสตรีม ยอดโดเนทขั้นต่ำ (ไม่ต่ำกว่า ฿20), **คำต้องห้าม** (ซ่อนเป็น *** บนจอและไม่อ่านออกเสียง จับได้แม้มีเว้นวรรคหรือจุดคั่น) และ **เปิด/ปิดรับข้อความเสียง** มีผลทันทีโดยไม่ต้อง deploy ใหม่
+`https://<โดเมน>/admin` ใส่ ADMIN_KEY → ดูรายการโดเนทแยกแท็บ จ่ายแล้ว / รอจ่าย / ไม่สำเร็จ (มีปุ่ม **ตรวจกับ Omise** สำหรับกรณีผู้ชมบอกว่าโอนแล้วแต่ไม่ขึ้นจอ และปุ่มโหลดเพิ่ม), ฟังเสียงก่อน, แสดงซ้ำ, **ข้ามข้อความที่กำลังแสดง**, ปุ่ม "ส่งแจ้งเตือนทดสอบ" และ **ตั้งค่าหน้าโดเนท**: เปลี่ยนรูปโปรไฟล์ ชื่อสตรีม ยอดโดเนทขั้นต่ำ (ไม่ต่ำกว่า ฿20), **คำต้องห้าม** (ซ่อนเป็น *** บนจอและไม่อ่านออกเสียง จับได้แม้มีเว้นวรรคหรือจุดคั่น) และ **เปิด/ปิดรับข้อความเสียง** มีผลทันทีโดยไม่ต้อง deploy ใหม่
 
 ### แนะนำเพิ่มเติม (ตั้งใน Cloudflare Dashboard)
 1. **Cloudflare Access** ครอบ `/admin*` และ `/api/admin/*` เป็นชั้นที่ 2
-2. **WAF → Rate limiting rule** สำหรับ `/api/donate`
+2. ในโค้ดจำกัดจำนวนคำขอต่อ IP ไว้แล้ว (donate 10/นาที, webhook 60/นาที, การใส่ key 40/นาที) ถ้าโดนยิงหนักจริงค่อยเพิ่ม **WAF → Rate limiting rule** ใน Dashboard
+4. เก็บ `.prod-keys.txt` ไว้ใน Password Manager แทนโฟลเดอร์โปรเจกต์ ถ้าทำได้
 3. ทดสอบด้วย Omise **Test mode** ก่อนเปิดใช้จริง
 
 ### พัฒนาบนเครื่อง

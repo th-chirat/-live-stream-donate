@@ -1,5 +1,9 @@
 "use strict";
-// OBS overlay. URL: /overlay?key=OVERLAY_KEY[&options]
+// OBS overlay. URL: /overlay?[options]#key=OVERLAY_KEY
+// The key goes after "#": browsers never send that part to the server, so it
+// can't end up in request logs. (?key= still works but is moved to # on load.)
+// The key is traded for a token that expires (POST /api/overlay/token), and
+// only the token appears in the WebSocket / audio URLs.
 //   pos=top|center|bottom   where the card sits (default top)
 //   scale=0.5..2.5          card size (default 1)
 //   confetti=0              turn the confetti burst off (default on)
@@ -14,7 +18,15 @@
 // computer's Thai voice (which OBS does NOT capture). Voice donations play their clip after.
 (() => {
   const params = new URLSearchParams(location.search);
-  const key = params.get("key") || "";
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const key = hash.get("key") || params.get("key") || "";
+  if (params.has("key")) {
+    // Old-style URL: take the key out of the query so reloads don't send it.
+    params.delete("key");
+    hash.set("key", key);
+    const q = params.toString();
+    history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + "#" + hash.toString());
+  }
   const demo = params.get("demo") === "1";
   const tts = demo ? params.get("tts") === "1" : params.get("tts") !== "0";
   const voiceName = /^[A-Za-z]{2,24}$/.test(params.get("voice") || "") ? params.get("voice") : "";
@@ -57,16 +69,44 @@
     status("โหมดตัวอย่าง (demo)");
   }
 
-  if (!key && !demo) status("ไม่มี key ใน URL");
+  if (!key && !demo) status("ไม่มี key ใน URL (ใส่ต่อท้ายแบบ #key=...)");
+
+  // ---------------------------------------------------------- token
+  // Fetched with the key in a POST body; renewed well before it expires.
+  let token = "";
+  let tokenExp = 0;
+  async function freshToken() {
+    if (token && tokenExp - Date.now() > 30 * 60 * 1000) return token;
+    const r = await fetch("/api/overlay/token", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key }), cache: "no-store",
+    });
+    if (r.status === 401) { status("key ไม่ถูกต้อง ตรวจ URL ใน OBS"); throw new Error("bad key"); }
+    if (!r.ok) throw new Error("token " + r.status);
+    const j = await r.json();
+    token = String(j.token || "");
+    tokenExp = Number(j.expires_at) || 0;
+    return token;
+  }
+  if (key) setInterval(() => freshToken().catch(() => {}), 20 * 60 * 1000);
+  const t = () => encodeURIComponent(token);
 
   // ---------------------------------------------------------- websocket
   let ws = null;
   let backoff = 1000;
   let pingTimer = null;
 
-  function connect() {
+  async function connect() {
+    try {
+      await freshToken();
+    } catch (e) {
+      if (e.message !== "bad key") status("ขอ token ไม่สำเร็จ กำลังลองใหม่…");
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 30000);
+      return;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/ws?key=${encodeURIComponent(key)}`);
+    ws = new WebSocket(`${proto}//${location.host}/ws?t=${t()}`);
     ws.onopen = () => {
       backoff = 1000;
       status("เชื่อมต่อแล้ว");
@@ -111,7 +151,6 @@
   function present(d) {
     return new Promise((resolve) => {
       let finished = false;
-      const timers = [];
       let audio = null;
       let ttsAudio = null;
 
@@ -123,7 +162,8 @@
       card.classList.remove("hide", "show");
       void card.offsetWidth; // restart the entrance + sheen animations
       card.classList.add("show");
-      if (confettiOn) setTimeout(() => confetti(d.amount), 180);
+      const timers = [];
+      if (confettiOn) timers.push(setTimeout(() => confetti(d.amount), 180));
 
       const finish = () => {
         if (finished) return;
@@ -148,12 +188,16 @@
       timers.push(setTimeout(finish, MAX_VOICE_MS + 30000));
 
       // Start downloading the spoken alert now so it's ready when the chime ends.
-      const ttsUrl = tts && key && /^([0-9a-f]{32}|test)$/.test(d.id || "")
-        ? `/api/tts/${d.id}?key=${encodeURIComponent(key)}${voiceName ? "&voice=" + voiceName : ""}`
+      // Demo alerts use the server's test read-out (needs the key in the URL).
+      const ttsId = d.id === "demo" ? "test" : d.id || "";
+      const ttsUrl = tts && token && /^([0-9a-f]{32}|test)$/.test(ttsId)
+        ? `/api/tts/${ttsId}?t=${t()}${voiceName ? "&voice=" + voiceName : ""}`
         : "";
       if (ttsUrl) {
         ttsAudio = new Audio();
         ttsAudio.preload = "auto";
+        ttsAudio.playbackRate = rate;
+        ttsAudio.defaultPlaybackRate = rate;
         ttsAudio.src = ttsUrl;
       }
 
@@ -173,7 +217,7 @@
         }
         if (finished) return;
         if (d.voice && /^[0-9a-f]{32}$/.test(d.id)) {
-          audio = new Audio(`/api/voice/${d.id}?key=${encodeURIComponent(key)}`);
+          audio = new Audio(`/api/voice/${d.id}?t=${t()}`);
           audio.onended = endAfterMin;
           audio.onerror = endAfterMin;
           audio.play().catch(endAfterMin);
@@ -193,12 +237,15 @@
     });
   }
 
-  /** Play an <audio> to the end. Resolves true if it played, false if it failed to load/play. */
+  /** Play an <audio> to the end. Resolves true if it played, false if it never
+   *  started (failed to load, blocked, or stalled until the time limit). */
   function playToEnd(a, maxMs) {
     return new Promise((resolve) => {
       let done = false;
-      const end = (ok) => { if (done) return; done = true; clearTimeout(t); resolve(ok); };
-      const t = setTimeout(() => { a.pause(); end(true); }, maxMs);
+      let started = false;
+      const end = (ok) => { if (done) return; done = true; clearTimeout(timer); resolve(ok); };
+      const timer = setTimeout(() => { a.pause(); end(started && a.currentTime > 0.3); }, maxMs);
+      a.onplaying = () => { started = true; };
       a.onended = () => end(true);
       a.onerror = () => end(false);
       a.play().catch(() => end(false));

@@ -58,19 +58,45 @@
   $("btn-logout").addEventListener("click", () => logout());
 
   // ---------------------------------------------------------- list
-  async function load() {
-    const r = await api("/api/admin/donations");
-    const { donations } = await r.json();
-    render(donations);
+  // One tab per status; "โหลดเพิ่ม" pages back in time. The 15 s refresh only
+  // reloads the first page, and leaves the list alone once you've paged back.
+  let tab = "paid";
+  let next = null;
+  let paged = false;
+  const METHOD = { promptpay: "พร้อมเพย์", truemoney_qr: "TrueMoney", truemoney_jumpapp: "TrueMoney",
+    mobile_banking_ktb: "กรุงไทย", mobile_banking_kbank: "กสิกรไทย", mobile_banking_scb: "ไทยพาณิชย์" };
+
+  async function load(more = false) {
+    if (!more && paged) return;
+    const q = new URLSearchParams({ status: tab });
+    if (more && next != null) q.set("before", String(next));
+    const r = await api("/api/admin/donations?" + q);
+    const data = await r.json();
+    next = data.next;
+    if (more) paged = true;
+    render(data.donations, more);
+    $("btn-more").hidden = next == null;
   }
 
-  function render(rows) {
+  for (const b of document.querySelectorAll(".tab")) {
+    b.addEventListener("click", () => {
+      tab = b.dataset.status;
+      for (const x of document.querySelectorAll(".tab")) x.setAttribute("aria-selected", String(x === b));
+      $("list-hint").hidden = tab === "paid";
+      paged = false;
+      next = null;
+      load().catch(() => {});
+    });
+  }
+  $("btn-more").addEventListener("click", () => load(true).catch(() => {}));
+
+  function render(rows, append) {
     const list = $("list");
-    list.replaceChildren();
-    if (!rows.length) {
+    if (!append) list.replaceChildren();
+    if (!rows.length && !append) {
       const p = document.createElement("p");
       p.className = "empty";
-      p.textContent = "ยังไม่มีโดเนท";
+      p.textContent = tab === "paid" ? "ยังไม่มีโดเนท" : tab === "pending" ? "ไม่มีรายการที่รอจ่าย" : "ไม่มีรายการที่ไม่สำเร็จ";
       list.appendChild(p);
       return;
     }
@@ -81,12 +107,36 @@
       top.append(
         el("span", "row-name", d.name),
         el("span", "row-amount", "฿" + Number(d.amount).toLocaleString("th-TH")),
-        el("span", "row-time", new Date(d.paid_at).toLocaleString("th-TH")),
+        el("span", "row-time", new Date(d.paid_at || d.created_at).toLocaleString("th-TH")),
+        el("span", "row-status", METHOD[d.method] || d.method || ""),
       );
       main.append(top);
       if (d.message) main.append(el("p", "row-msg", d.message));
 
       const actions = el("div", "row-actions");
+      if (d.status !== "paid") {
+        const recheck = el("button", "btn", "ตรวจกับ Omise");
+        recheck.type = "button";
+        recheck.addEventListener("click", async () => {
+          recheck.disabled = true;
+          try {
+            const r = await api("/api/admin/recheck", { method: "POST", body: JSON.stringify({ id: d.id }) });
+            const { status } = await r.json();
+            setStatus(status === "paid" ? `จ่ายแล้วจริง ส่งขึ้นจอแล้ว (${d.name})`
+              : status === "pending" ? "Omise ยังบอกว่ารอจ่าย" : "Omise บอกว่าไม่สำเร็จหรือหมดเวลา ยังไม่มีการตัดเงิน");
+            paged = false;
+            await load();
+          } catch (err) {
+            if (err.message !== "unauthorized") setStatus(err.userMessage || "ตรวจไม่สำเร็จ ลองใหม่อีกครั้ง");
+          } finally {
+            recheck.disabled = false;
+          }
+        });
+        actions.append(recheck);
+        row.append(main, actions);
+        list.appendChild(row);
+        continue;
+      }
       if (d.has_voice) {
         const listen = el("button", "btn", "ฟัง");
         listen.type = "button";
@@ -196,15 +246,16 @@
       const del = el("button", "", "×");
       del.type = "button";
       del.setAttribute("aria-label", "ลบคำ " + w);
-      del.addEventListener("click", () => saveBanned(banned.filter((x) => x !== w), `ลบ "${w}" แล้ว`));
+      del.addEventListener("click", () => saveBanned({ banned_remove: [w] }, `ลบ "${w}" แล้ว`));
       chip.append(el("span", "", w), del);
       list.append(chip);
     }
   }
 
-  async function saveBanned(next, done) {
+  // Sends only the change, so two open admin tabs can't undo each other's edits.
+  async function saveBanned(change, done) {
     try {
-      const r = await api("/api/admin/settings", { method: "POST", body: JSON.stringify({ banned_words: next }) });
+      const r = await api("/api/admin/settings", { method: "POST", body: JSON.stringify(change) });
       showSettings(await r.json());
       setMsg(done, "ban-status");
       return true;
@@ -220,7 +271,8 @@
     if (!words.length) return;
     const fresh = words.filter((w) => !banned.includes(w));
     if (banned.length + fresh.length > banLimits.words) return setMsg(`ใส่คำต้องห้ามได้สูงสุด ${banLimits.words} คำ`, "ban-status");
-    if (await saveBanned([...banned, ...fresh], `เพิ่มคำต้องห้ามแล้ว ${fresh.length} คำ`)) $("ban-input").value = "";
+    if (!fresh.length) { $("ban-input").value = ""; return setMsg("คำนี้มีอยู่แล้ว", "ban-status"); }
+    if (await saveBanned({ banned_add: fresh }, `เพิ่มคำต้องห้ามแล้ว ${fresh.length} คำ`)) $("ban-input").value = "";
   });
 
   function showAvatar(url, name) {
@@ -307,10 +359,18 @@
       const ctx = canvas.getContext("2d");
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, out, out);
-      for (const [type, q] of [["image/webp", 0.85], ["image/jpeg", 0.85]]) {
-        const blob = await new Promise((res) => canvas.toBlob(res, type, q));
-        if (blob && blob.type === type && blob.size <= 200 * 1024) return blob;
-      }
+      const webp = await new Promise((res) => canvas.toBlob(res, "image/webp", 0.85));
+      if (webp && webp.type === "image/webp" && webp.size <= 200 * 1024) return webp;
+      // No WebP encoder (older Safari): JPEG has no transparency, so paint the
+      // transparent parts white instead of letting them turn black.
+      const flat = document.createElement("canvas");
+      flat.width = flat.height = out;
+      const fctx = flat.getContext("2d");
+      fctx.fillStyle = "#fff";
+      fctx.fillRect(0, 0, out, out);
+      fctx.drawImage(canvas, 0, 0);
+      const jpeg = await new Promise((res) => flat.toBlob(res, "image/jpeg", 0.85));
+      if (jpeg && jpeg.type === "image/jpeg" && jpeg.size <= 200 * 1024) return jpeg;
       throw new Error("too big");
     } finally {
       URL.revokeObjectURL(url);

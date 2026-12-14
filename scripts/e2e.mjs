@@ -12,6 +12,19 @@ const vars = Object.fromEntries(
 );
 if (!vars.OMISE_SECRET_KEY?.startsWith("skey_test_")) throw new Error("e2e needs an Omise TEST secret key");
 
+// Each request gets its own test IP (CF-Connecting-IP; Cloudflare overwrites it
+// in production), so the per-IP rate limits don't trip mid-run. Tests that are
+// about rate limiting pass a fixed IP themselves.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (url, opts = {}) => {
+  if (String(url).startsWith(BASE)) {
+    const h = new Headers(opts.headers || {});
+    if (!h.has("CF-Connecting-IP")) h.set("CF-Connecting-IP", `198.51.${Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`);
+    opts = { ...opts, headers: h };
+  }
+  return realFetch(url, opts);
+};
+
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => {
   cond ? pass++ : fail++;
@@ -44,7 +57,9 @@ async function chargeFor(donationId) {
 }
 
 // ---- donate endpoint guards
-const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, ...new Array(200).fill(7)]);
+// Minimal WebM/Opus header (EBML DocType "webm", audio codec only).
+const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84, ...Buffer.from("webm"), 0x86, 0x86, ...Buffer.from("A_OPUS"), ...new Array(200).fill(7)]);
+const webmVideo = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84, ...Buffer.from("webm"), 0x86, 0x85, ...Buffer.from("V_VP8"), ...new Array(200).fill(7)]);
 function donateForm(opts = {}) {
   const fd = new FormData();
   fd.append("amount", opts.amount ?? "100");
@@ -81,19 +96,27 @@ check("donate rejects text AND voice together", (await post(donateForm({ voice: 
   check("config minimum is ฿20", cfg.min_amount === 20);
 }
 check("donate rejects non-audio voice file", (await post(donateForm({ voice: new TextEncoder().encode("<html><script>alert(1)</script></html>") }))).status === 400);
+check("donate rejects a video file posing as voice", (await post(donateForm({ voice: webmVideo }))).status === 400);
 check("donate rejects oversized voice", (await post(donateForm({ voice: new Uint8Array(700_000).fill(1) }))).status === 413);
 
-// ---- overlay websocket
-const wsUrl = (k) => BASE.replace("http", "ws") + "/ws?key=" + encodeURIComponent(k);
+// ---- overlay token + websocket (the key itself never goes in a URL)
+const getToken = (k) => fetch(BASE + "/api/overlay/token", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: k }) });
+const TOKEN = (await (await getToken(vars.OVERLAY_KEY)).json()).token || "";
+const wsUrl = (q) => BASE.replace("http", "ws") + "/ws?" + q;
+const opens = (url) => new Promise((res) => {
+  const s = new WebSocket(url);
+  s.onopen = () => { s.close(); res("open"); };
+  s.onerror = () => res("error");
+});
+check("overlay token issued for the right key", /^\d+\.[0-9a-f]{64}$/.test(TOKEN));
+check("overlay token refused for a wrong key", (await getToken("wrong-key")).status === 401);
+check("overlay socket rejects a bad token", (await opens(wsUrl("t=123.abc"))) === "error");
+check("overlay socket no longer takes the key in the URL", (await opens(wsUrl("key=" + encodeURIComponent(vars.OVERLAY_KEY)))) === "error");
 {
-  const bad = await new Promise((res) => {
-    const ws = new WebSocket(wsUrl("wrong-key"));
-    ws.onopen = () => { ws.close(); res("open"); };
-    ws.onerror = () => res("error");
-  });
-  check("overlay socket rejects wrong key", bad === "error");
+  const [exp, mac] = TOKEN.split(".");
+  check("overlay socket rejects a token with an edited expiry", (await opens(wsUrl(`t=${Number(exp) + 1}.${mac}`))) === "error");
 }
-const ws = new WebSocket(wsUrl(vars.OVERLAY_KEY));
+const ws = new WebSocket(wsUrl("t=" + encodeURIComponent(TOKEN)));
 const inbox = [];
 ws.onmessage = (e) => inbox.push(JSON.parse(e.data));
 await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
@@ -206,9 +229,10 @@ check("failed payment -> expired, no alert", (await waitStatus(C.body.id, "expir
 
 // ---- voice access
 {
-  const ok = await fetch(`${BASE}/api/voice/${A.body.id}?key=${encodeURIComponent(vars.OVERLAY_KEY)}`);
-  check("voice served to overlay key", ok.status === 200 && ok.headers.get("content-type") === "audio/webm");
-  check("voice refused without key", (await fetch(`${BASE}/api/voice/${A.body.id}?key=nope`)).status === 401);
+  const ok = await fetch(`${BASE}/api/voice/${A.body.id}?t=${encodeURIComponent(TOKEN)}`);
+  check("voice served to overlay token", ok.status === 200 && ok.headers.get("content-type") === "audio/webm");
+  check("voice refused without token", (await fetch(`${BASE}/api/voice/${A.body.id}?t=nope`)).status === 401);
+  check("voice refused with the raw key in the URL", (await fetch(`${BASE}/api/voice/${A.body.id}?key=${encodeURIComponent(vars.OVERLAY_KEY)}`)).status === 401);
 }
 
 // ---- admin
@@ -304,13 +328,92 @@ check("failed payment -> expired, no alert", (await waitStatus(C.body.id, "expir
   check("voice clip refused while voice is off", (await post(donateForm({ voice: webm }))).status === 400);
   check("text donation still works while voice is off", (await post(donateForm({ message: "hi" }))).status === 200);
   check("overlay can't fetch clips while voice is off",
-    (await fetch(`${BASE}/api/voice/${A.body.id}?key=${encodeURIComponent(vars.OVERLAY_KEY)}`)).status === 404);
+    (await fetch(`${BASE}/api/voice/${A.body.id}?t=${encodeURIComponent(TOKEN)}`)).status === 404);
   inbox.length = 0;
   await fetch(BASE + "/api/admin/replay", { method: "POST", headers: json, body: JSON.stringify({ id: A.body.id }) });
   await wait(500);
   check("replayed voice donation plays without its clip", alerts().some((m) => m.id === A.body.id && m.voice === false));
   await save({ voice_enabled: before.voice_enabled });
   check("voice back on after test", (await cfg()).voice_enabled === before.voice_enabled);
+}
+
+// ---- webhook hardening
+{
+  // Only charge.complete is acted on.
+  const E = await donate({ name: "event-filter" });
+  const chE = await chargeFor(E.body.id);
+  await omise("POST", `/charges/${chE.id}/mark_as_paid`);
+  const r = await fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.create", data: { object: "charge", id: chE.id } }) });
+  check("webhook ignores events other than charge.complete", r.status === 200 && (await r.json()).ignored === true);
+
+  // Replaying a known charge id: one Omise look-up per interval, not one per request.
+  const t0 = Date.now();
+  const burst = await Promise.all(Array.from({ length: 6 }, () =>
+    fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.complete", data: { object: "charge", id: chE.id } }) })));
+  const row = JSON.parse(execSync(`npx --yes wrangler@4 d1 execute stream-donate --local --json --command "SELECT status FROM donations WHERE id='${E.body.id}'"`,
+    { cwd: new URL("..", import.meta.url), encoding: "utf8" }))[0].results[0];
+  check("webhook burst for one charge still settles once", burst.every((x) => x.status === 200) && row.status === "paid"
+    && alerts().filter((m) => m.id === E.body.id).length === 1, `${Date.now() - t0} ms`);
+
+  // Charge id not saved yet (e.g. a D1 error right after create_charge): the
+  // webhook matches by the donation id in the charge's metadata, after Omise confirms.
+  const F = await donate({ name: "metadata-match" });
+  const chF = await chargeFor(F.body.id);
+  execSync(`npx --yes wrangler@4 d1 execute stream-donate --local --command "UPDATE donations SET charge_id=NULL WHERE id='${F.body.id}'"`,
+    { cwd: new URL("..", import.meta.url), stdio: "ignore" });
+  await omise("POST", `/charges/${chF.id}/mark_as_paid`);
+  const forged = await fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.complete", data: { object: "charge", id: chE.id, metadata: { donation_id: F.body.id } } }) });
+  check("metadata fallback refuses another donation's charge", forged.status === 200 && (await status(F.body.id)) === "pending");
+  await wait(3200);
+  await fetch(BASE + "/webhook/omise", { method: "POST", body: JSON.stringify({ key: "charge.complete", data: { object: "charge", id: chF.id, metadata: { donation_id: F.body.id } } }) });
+  await wait(800);
+  check("webhook matches a charge whose id wasn't saved yet", (await status(F.body.id)) === "paid" && alerts().some((m) => m.id === F.body.id));
+}
+
+// ---- admin: lists by status, re-check with Omise
+{
+  const auth = { Authorization: "Bearer " + vars.ADMIN_KEY };
+  const json = { ...auth, "Content-Type": "application/json" };
+  const G = await donate({ name: "recheck-me" });
+  const chG = await chargeFor(G.body.id);
+  const pend = await (await fetch(BASE + "/api/admin/donations?status=pending", { headers: auth })).json();
+  check("admin lists pending donations", pend.donations.some((d) => d.id === G.body.id) && pend.donations.every((d) => d.status === "pending"));
+  const exp = await (await fetch(BASE + "/api/admin/donations?status=expired", { headers: auth })).json();
+  check("admin lists failed/expired donations", exp.donations.some((d) => d.id === C.body.id) && exp.donations.every((d) => d.status === "expired"));
+  const page1 = await (await fetch(BASE + "/api/admin/donations?status=paid", { headers: auth })).json();
+  check("admin list has a paging cursor field", "next" in page1);
+  await omise("POST", `/charges/${chG.id}/mark_as_paid`);
+  await wait(3200); // the donate call's poll slot
+  const rc = await fetch(BASE + "/api/admin/recheck", { method: "POST", headers: json, body: JSON.stringify({ id: G.body.id }) });
+  const rcBody = await rc.json();
+  await wait(500);
+  check("admin re-check confirms a paid donation and alerts", rc.status === 200 && rcBody.status === "paid" && alerts().some((m) => m.id === G.body.id), JSON.stringify(rcBody));
+  check("re-check refuses without key", (await fetch(BASE + "/api/admin/recheck", { method: "POST", body: JSON.stringify({ id: G.body.id }) })).status === 401);
+
+  // Banned words: add/remove edit the list instead of replacing it.
+  const before = (await (await fetch(BASE + "/api/admin/settings", { headers: auth })).json()).banned_words;
+  const save = (b) => fetch(BASE + "/api/admin/settings", { method: "POST", headers: json, body: JSON.stringify(b) }).then((r) => r.json());
+  await save({ banned_words: ["one"] });
+  await Promise.all([save({ banned_add: ["two"] }), save({ banned_add: ["three"] })]);
+  let now = (await save({})).banned_words;
+  check("banned_add from two tabs keeps both words", ["one", "two", "three"].every((w) => now.includes(w)), JSON.stringify(now));
+  now = (await save({ banned_remove: ["TWO"] })).banned_words;
+  check("banned_remove removes only that word", !now.includes("two") && now.includes("one") && now.includes("three"), JSON.stringify(now));
+  await save({ banned_words: before });
+}
+
+// ---- rate limits (fixed IP)
+{
+  const ip = { "CF-Connecting-IP": "203.0.113.77" };
+  const codes = [];
+  for (let i = 0; i < 12; i++) {
+    const fd = donateForm({ amount: "1" });
+    codes.push((await fetch(BASE + "/api/donate", { method: "POST", body: fd, headers: { ...ip, Origin: vars.PUBLIC_URL } })).status);
+  }
+  check("donate is rate limited per IP", codes.slice(0, 10).every((c) => c === 400) && codes.slice(10).every((c) => c === 429), codes.join(","));
+  const tries = [];
+  for (let i = 0; i < 42; i++) tries.push((await fetch(BASE + "/api/overlay/token", { method: "POST", headers: { ...ip, "Content-Type": "application/json" }, body: '{"key":"guess"}' })).status);
+  check("key guessing is rate limited per IP", tries.includes(429) && tries.indexOf(429) >= 40, `first 429 at ${tries.indexOf(429)}`);
 }
 
 ws.close();

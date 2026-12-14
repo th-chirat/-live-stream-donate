@@ -6,9 +6,10 @@ compatibility_date = "2026-11-01"
 command = "cargo install -q worker-build@~0.8 && worker-build --release"
 watch_dir = ["src", "public"]   # pages are compiled into the Worker
 
-# Cleanup job: expires unpaid donations and clears old voice flags.
+# Cleanup job: expires unpaid donations and clears old voice flags. Every 10 minutes
+# with a small batch each time, to stay under the Free plan's subrequest limit.
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/10 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -30,7 +31,23 @@ tag = "v1"
 new_sqlite_classes = ["OverlayHub"]
 
 [observability]
-enabled = true
+enabled = true   # logs request URLs: never put the overlay/admin key in a URL (overlay uses #key= and short-lived tokens)
+
+# Per-IP rate limits (Workers Rate Limiting API; period must be 10 or 60 seconds).
+[[ratelimits]]
+name = "LIMIT_DONATE"     # POST /api/donate
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "LIMIT_AUTH"       # any request that presents the admin or overlay key
+namespace_id = "1002"
+simple = { limit = 40, period = 60 }
+
+[[ratelimits]]
+name = "LIMIT_WEBHOOK"    # POST /webhook/omise
+namespace_id = "1003"
+simple = { limit = 60, period = 60 }
 
 # Generic settings. Site-specific values (PUBLIC_URL, STREAMER_NAME, STREAMER_TAGLINE,
 # TURNSTILE_SITE_KEY) and all secrets are set with `wrangler secret put` so this public

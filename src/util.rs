@@ -1,5 +1,7 @@
 //! Small, dependency-light helpers shared by the handlers.
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use worker::*;
 
@@ -128,20 +130,71 @@ pub fn mask_banned(text: &str, banned: &[String], repl: &str) -> String {
 }
 
 /// Identify audio by magic bytes; never trust the client's Content-Type.
+/// Only audio is accepted: WebM/MP4/Ogg containers that carry a video track
+/// (or MP4-family images such as HEIC/AVIF) are refused.
 pub fn sniff_audio(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
         return None;
     }
+    let head = &bytes[..bytes.len().min(64)];
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Some("audio/webm");
+        // EBML DocType must be "webm" (not generic Matroska), and no video codec.
+        let video = [&b"V_VP8"[..], b"V_VP9", b"V_AV1", b"V_MPEG4", b"V_MPEGH", b"V_THEORA", b"V_UNCOMPRESSED"];
+        if contains(head, b"webm") && !video.iter().any(|v| contains(bytes, v)) {
+            return Some("audio/webm");
+        }
+        return None;
     }
     if bytes.starts_with(b"OggS") {
-        return Some("audio/ogg");
+        return (!contains(bytes, b"theora") && !contains(bytes, b"OVP80")).then_some("audio/ogg");
     }
     if &bytes[4..8] == b"ftyp" {
+        let images = [&b"heic"[..], b"heix", b"hevc", b"heim", b"heis", b"avif", b"avis", b"mif1", b"msf1"];
+        if images.contains(&&bytes[8..12]) || has_mp4_video_track(bytes) {
+            return None;
+        }
         return Some("audio/mp4");
     }
     None
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// MP4 handler box: 'hdlr' + version/flags(4) + pre_defined(4) + handler_type(4).
+fn has_mp4_video_track(bytes: &[u8]) -> bool {
+    bytes.windows(4).enumerate().any(|(i, w)| w == b"hdlr" && bytes.get(i + 12..i + 16) == Some(b"vide"))
+}
+
+/// PUBLIC_URL without a trailing slash, so Origin checks and built URLs match.
+pub fn public_url(env: &Env) -> String {
+    var_str(env, "PUBLIC_URL", "").trim().trim_end_matches('/').to_string()
+}
+
+/// Overlay tokens are short-lived stand-ins for OVERLAY_KEY in URLs (the
+/// WebSocket, voice clips and TTS audio): URLs end up in logs and history, so
+/// only something that expires may appear there. Format: "<exp_ms>.<hmac hex>".
+pub const OVERLAY_TOKEN_TTL_MS: i64 = 6 * 60 * 60 * 1000;
+
+pub fn overlay_token(key: &str, exp_ms: i64) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes any key length");
+    mac.update(b"overlay-token-v1:");
+    mac.update(exp_ms.to_string().as_bytes());
+    format!("{exp_ms}.{}", hex::encode(mac.finalize().into_bytes()))
+}
+
+pub fn overlay_token_ok(key: &str, token: &str, now_ms: i64) -> bool {
+    if key.is_empty() || token.len() > 128 {
+        return false;
+    }
+    let Some(exp_ms) = token.split_once('.').and_then(|(e, _)| e.parse::<i64>().ok()) else {
+        return false;
+    };
+    if exp_ms <= now_ms || exp_ms > now_ms + OVERLAY_TOKEN_TTL_MS + 60_000 {
+        return false;
+    }
+    secret_eq(token, &overlay_token(key, exp_ms))
 }
 
 /// Profile pictures: PNG, JPEG or WebP only (never SVG, which can carry script).
@@ -248,10 +301,32 @@ mod tests {
 
     #[test]
     fn sniffs() {
-        assert_eq!(sniff_audio(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0]), Some("audio/webm"));
-        assert_eq!(sniff_audio(b"OggS\0\0\0\0\0\0\0\0"), Some("audio/ogg"));
-        assert_eq!(sniff_audio(b"\0\0\0\x20ftypM4A "), Some("audio/mp4"));
+        let webm = |extra: &[u8]| [&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x84][..], b"webm", b"\x18\x53\x80\x67", extra].concat();
+        assert_eq!(sniff_audio(&webm(b"\x86\x86A_OPUS")), Some("audio/webm"));
+        assert_eq!(sniff_audio(&webm(b"\x86\x85V_VP8")), None, "webm video");
+        assert_eq!(sniff_audio(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x88, b'm', b'a', b't', b'r', b'o', b's', b'k', b'a']), None, "mkv");
+        assert_eq!(sniff_audio(b"OggS\0\0\0\0\0\0\0\0OpusHead"), Some("audio/ogg"));
+        assert_eq!(sniff_audio(b"OggS\0\0\0\0\0\0\0\0\x80theora"), None);
+        assert_eq!(sniff_audio(b"\0\0\0\x20ftypM4A \0\0\0\0hdlr\0\0\0\0\0\0\0\0soun"), Some("audio/mp4"));
+        assert_eq!(sniff_audio(b"\0\0\0\x20ftypisom\0\0\0\0hdlr\0\0\0\0\0\0\0\0vide"), None, "mp4 video");
+        assert_eq!(sniff_audio(b"\0\0\0\x20ftypheic\0\0\0\0"), None, "heic");
+        assert_eq!(sniff_audio(b"\0\0\0\x20ftypavif\0\0\0\0"), None, "avif");
         assert_eq!(sniff_audio(b"<html><script>"), None);
+    }
+
+    #[test]
+    fn overlay_tokens() {
+        let now = 1_800_000_000_000;
+        let t = overlay_token("k3y", now + 1000);
+        assert!(overlay_token_ok("k3y", &t, now));
+        assert!(!overlay_token_ok("other", &t, now), "wrong key");
+        assert!(!overlay_token_ok("k3y", &t, now + 2000), "expired");
+        let far = overlay_token("k3y", now + OVERLAY_TOKEN_TTL_MS * 10);
+        assert!(!overlay_token_ok("k3y", &far, now), "too far in the future");
+        let (exp, mac) = t.split_once('.').unwrap();
+        assert!(!overlay_token_ok("k3y", &format!("{}.{mac}", exp.parse::<i64>().unwrap() + 1), now), "tampered expiry");
+        assert!(!overlay_token_ok("k3y", "", now));
+        assert!(!overlay_token_ok("", &t, now), "no key configured");
     }
 
     #[test]

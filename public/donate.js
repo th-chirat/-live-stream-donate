@@ -148,10 +148,16 @@
       validate();
       renderTurnstile(siteKey);
     });
+    const blocked = () => {
+      if (turnstileId !== null) return;
+      showError("โหลดระบบยืนยันว่าไม่ใช่บอทไม่สำเร็จ ถ้าเปิดตัวบล็อกโฆษณาอยู่ ให้ปิดสำหรับเว็บนี้ แล้วรีเฟรชหน้า");
+    };
     const s = document.createElement("script");
     s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad";
     s.async = true;
+    s.onerror = blocked;
     document.head.appendChild(s);
+    setTimeout(blocked, 15000); // loaded but never rendered (e.g. blocked mid-way)
   }
 
   function renderTurnstile(siteKey) {
@@ -161,7 +167,11 @@
       theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
       callback: (t) => { turnstileToken = t; validate(); },
       "expired-callback": () => { turnstileToken = ""; validate(); },
-      "error-callback": () => { turnstileToken = ""; validate(); },
+      "error-callback": () => {
+        turnstileToken = "";
+        validate();
+        showError("ยืนยันว่าไม่ใช่บอทไม่สำเร็จ กรุณารีเฟรชหน้าแล้วลองใหม่");
+      },
     });
   }
 
@@ -350,9 +360,15 @@
     return !!m && !["http", "https", "javascript", "data", "file", "blob", "vbscript", "ftp", "ws", "wss"].includes(m[1].toLowerCase());
   }
 
+  // A phone or tablet that can open a bank / TrueMoney app. Screen size and
+  // touch alone are not enough: a touchscreen Windows laptop has no bank app.
   function isMobile() {
-    return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-      (window.matchMedia && matchMedia("(pointer: coarse)").matches && innerWidth < 900);
+    if (navigator.userAgentData && typeof navigator.userAgentData.mobile === "boolean" &&
+        navigator.userAgentData.mobile) return true;
+    const ua = navigator.userAgent;
+    if (/Android|iPhone|iPad|iPod/i.test(ua)) return true;
+    // iPadOS reports itself as a Mac; a real Mac has no multi-touch screen.
+    return /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
   }
 
   // ---------------------------------------------------------------- pay view
@@ -417,11 +433,19 @@
 
   document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
 
-  $("pay-cancel").addEventListener("click", () => {
+  $("pay-cancel").addEventListener("click", async () => {
+    if (!current) return show("form");
+    if (!confirm("ยกเลิกรายการนี้?\nถ้าสแกนจ่ายไปแล้ว ไม่ต้องห่วง ข้อความจะยังขึ้นจอตามปกติ")) return;
+    // One last look, in case the payment landed a moment ago.
+    try {
+      const r = await fetch(`/api/donation/${current.id}/status`, { cache: "no-store" });
+      if ((await r.json()).status === "paid") return finish("done");
+    } catch { /* treat as unpaid */ }
     // The unpaid QR simply expires; nothing is charged.
     clearInterval(poll);
     clearInterval(tick);
     current = null;
+    $("qr").removeAttribute("src");
     show("form");
   });
 
